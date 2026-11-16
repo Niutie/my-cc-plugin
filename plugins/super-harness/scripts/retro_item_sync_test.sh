@@ -107,6 +107,38 @@ OUT="$(env -u HARNESS_NO_UPSTREAM PATH="$TMP/bin:$PATH" $S retro-item-done 2 A3 
     && grep -A1 '    A3:' "$SS" | grep -q 'status: pending' \
     && ok "R8 upstream refusal → exit 1, harness ledger untouched" || { bad "R8 rc=$RC"; echo "$OUT"; }
 
+echo "== upstream folds story_dependencies (issue #33)"
+# BMad's sprint_status.py writes back through ruamel at width 80: a long flow list ends up on two lines
+cat > bin/uv <<'UV'
+#!/usr/bin/env python3
+import json, re, sys
+a = sys.argv
+f = a[a.index("--file") + 1]
+ids = [x["id"] for x in json.loads(a[a.index("--set-action-status") + 1])]
+t = open(f, encoding="utf-8").read()
+for i in ids:
+    t = re.sub(r"(- id: %s\n(?:    .*\n)*?    status: )\S+" % re.escape(i), r"\1done", t)
+t = t.replace("12-1-big: [1-1-a, 2-2, 3-3, 4-4, 5-5, 6-6, 7-7, 8-8, 9-9, 10-10, 11-11, 11-12]",
+              "12-1-big: [1-1-a, 2-2, 3-3, 4-4, 5-5, 6-6, 7-7, 8-8, 9-9, 10-10, 11-11, \n        11-12]")
+open(f, "w", encoding="utf-8").write(t)
+print(json.dumps({"ok": True}))
+UV
+chmod +x bin/uv
+python3 - "$SS" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+t = t.replace("    A3:\n      status: pending", "    A3:\n      status: pending\n    A4:\n      status: pending", 1)
+t += "  - id: epic-2-retro-A4\n    action: \"a4\"\n    status: open\n"
+t += "story_dependencies:\n  12-1-big: [1-1-a, 2-2, 3-3, 4-4, 5-5, 6-6, 7-7, 8-8, 9-9, 10-10, 11-11, 11-12]\n"
+open(p, "w", encoding="utf-8").write(t)
+PY
+OUT="$(env -u HARNESS_NO_UPSTREAM PATH="$TMP/bin:$PATH" $S retro-item-done 2 A4 2>&1)"; RC=$?
+[ $RC -eq 0 ] && echo "$OUT" | grep -qx 'NATIVE_VIA=upstream' && echo "$OUT" | grep -qx 'DEPS_UNFOLDED=12-1-big' \
+    && grep -qx '  12-1-big: \[1-1-a, 2-2, 3-3, 4-4, 5-5, 6-6, 7-7, 8-8, 9-9, 10-10, 11-11, 11-12\]' "$SS" \
+    && grep -A2 'id: epic-2-retro-A4' "$SS" | grep -q 'status: done' \
+    && ok "R9 a list the upstream script folded is joined back onto one line" || { bad "R9 rc=$RC"; echo "$OUT"; tail -4 "$SS"; }
+
 echo
 echo "retro_item_sync_test: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

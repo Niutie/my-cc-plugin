@@ -70,6 +70,11 @@ def _dep_tokens(raw: str) -> list[str]:
     return out
 
 
+class DependencyParseError(ValueError):
+    """story_dependencies has a line the parser can't place. Raised instead of
+    dropping it: a lost prerequisite lets a story start too early (issue #33)."""
+
+
 def parse_story_dependencies(text: str) -> dict:
     """Top-level `story_dependencies:` of sprint-status.yaml → {story_key: [tokens]}.
 
@@ -83,12 +88,32 @@ def parse_story_dependencies(text: str) -> dict:
           1-3-c:
             - 1-1
             - ext-contract-signoff
+          1-4-d: [1-1, 1-2,
+                1-3]              # a flow list may run over several lines
+
+    The last form is what BMad's retrospective sprint_status.py writes back: it
+    round-trips the file with ruamel at the default width of 80 and folds a long
+    flow list (issue #33). A line that fits none of these raises
+    DependencyParseError. No YAML library: `1.10` would load as the float 1.1.
     """
     out: dict = {}
     in_map = False
     child = None
     cur = None
-    for line in text.splitlines():
+    flow = None      # text of a flow list whose `]` hasn't come yet
+    flow_line = 0
+    for n, line in enumerate(text.splitlines(), 1):
+        if flow is not None:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if not line[0].isspace():
+                raise DependencyParseError(
+                    f"story_dependencies 第 {flow_line} 行 {cur} 的列表没有闭合（缺 `]`），第 {n} 行已是下一个顶层键")
+            flow += " " + _strip_comment(line.strip())
+            if "]" in flow:
+                out[cur].extend(_dep_tokens(flow))
+                flow = None
+            continue
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if not line[0].isspace():
@@ -102,18 +127,80 @@ def parse_story_dependencies(text: str) -> dict:
         st = line.strip()
         if child is None:
             child = ind
+        if ind < child:
+            raise DependencyParseError(f"story_dependencies 第 {n} 行缩进比上面的条目浅，认不出：{st}")
         if ind == child:
             m = re.match(r"^([^\s:#]+):\s*(.*)$", st)
             if not m:
-                cur = None
-                continue
+                raise DependencyParseError(f"story_dependencies 第 {n} 行认不出（应为 `<story key>: [...]`）：{st}")
             cur = m.group(1).strip("'\"")
-            val = _strip_comment(m.group(2))
-            out[cur] = _dep_tokens(val) if val else []
+            val = _strip_comment(m.group(2)).strip()
+            out[cur] = []
+            if val.startswith("[") and "]" not in val:
+                flow, flow_line = val, n
+            elif val:
+                out[cur] = _dep_tokens(val)
             continue
-        if cur is not None and st.startswith("- "):
+        if cur is None:
+            raise DependencyParseError(f"story_dependencies 第 {n} 行认不出：{st}")
+        if st.startswith("- ") or st == "-":
             out[cur].extend(_dep_tokens(st[2:]))
+        elif st.startswith("[") and not out[cur]:
+            # `key:` with the flow list on the next line
+            if "]" in _strip_comment(st):
+                out[cur] = _dep_tokens(_strip_comment(st))
+            else:
+                flow, flow_line = _strip_comment(st), n
+        else:
+            raise DependencyParseError(f"story_dependencies 第 {n} 行认不出（{cur} 下面的续行）：{st}")
+    if flow is not None:
+        raise DependencyParseError(f"story_dependencies 第 {flow_line} 行 {cur} 的列表没有闭合（缺 `]`）")
     return out
+
+
+def unfold_story_dependencies(text: str) -> tuple[str, list]:
+    """Join flow lists under `story_dependencies:` that run over several lines back
+    onto one line each (issue #33: BMad's retrospective sprint_status.py folds them
+    at ruamel's default width of 80). Returns (new text, keys joined). Comments on
+    the continuation lines are dropped; everything else is left byte for byte."""
+    lines = text.splitlines(keepends=True)
+    out, joined = [], []
+    in_map = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        s = line.rstrip("\r\n")
+        if s.strip() and not s[0].isspace() and not s.lstrip().startswith("#"):
+            in_map = re.match(r"^story_dependencies:\s*(#.*)?$", s) is not None
+            out.append(line)
+            i += 1
+            continue
+        m = re.match(r"^(\s+)([^\s:#]+):(\s*)(\[.*)$", s) if in_map else None
+        if not m or "]" in _strip_comment(m.group(4)):
+            out.append(line)
+            i += 1
+            continue
+        body = _strip_comment(m.group(4)).rstrip()
+        j = i + 1
+        while j < len(lines) and "]" not in body:
+            nxt = lines[j].rstrip("\r\n")
+            if nxt.strip() and not nxt[0].isspace():
+                break
+            if nxt.strip() and not nxt.lstrip().startswith("#"):
+                body += " " + _strip_comment(nxt.strip()).strip()
+            j += 1
+        if "]" not in body:
+            out.append(line)   # unclosed: leave it for the parser to report
+            i += 1
+            continue
+        body = re.sub(r"\s*,\s*", ", ", body)
+        body = re.sub(r"\[\s+", "[", body)
+        body = re.sub(r"\s+\]", "]", body)
+        eol = "\r\n" if line.endswith("\r\n") else "\n"
+        out.append(f"{m.group(1)}{m.group(2)}: {body}{eol}")
+        joined.append(m.group(2).strip("'\""))
+        i = j
+    return "".join(out), joined
 
 
 def epic_of_key(key: str) -> str | None:

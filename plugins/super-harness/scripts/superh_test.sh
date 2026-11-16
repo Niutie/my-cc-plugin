@@ -18,6 +18,14 @@
 #   X*  mark / cleanup / abandon
 #   K31 磁盘余量（issue #31）：低于阈值停派发 / 暂缓合流、disk-cleanup 一次、
 #       disk_full 阶段与自动重排上限、verify 的 ENOSPC 不记成 hold_kind=verify、spec 备份恢复
+#   K33 story_dependencies 折行的流式列表、读不懂时 halt；第二次合流冲突（issue #33）
+#   K34 内存（issue #34）：低于阈值停派发、reclaimed 阶段与一次一路重排、mem-wait；
+#       build-slot 编译令牌；keep-patch
+#   K35 几路共用的递增编号：合流前顺延、改引用、sequence_renumber_command（issue #35）
+#   K36 子模块：指针冲突自动合并、兼容清单、主线快进 + submodule update、清理子模块里的
+#       lane 分支；手工 rebase 到更新的 sprint 分支后 onto 跟着走（issue #36）
+#   K37 负载抖动记录：flaky、合流写进 spec、两路以上提示、已知抖动（issue #37）
+#   K38 start-run --epic 限定范围（issue #38）
 #
 # 用法：bash superh_test.sh   （从 plugin 源码树运行，脚本取同目录的 harness 脚本）
 
@@ -41,6 +49,8 @@ TMP="$(cd "$(mktemp -d)" && pwd -P)"
 # issue #31: disk_min_free_gb defaults to auto (up to 10G); pin the free space so the suite doesn't
 # depend on the machine (the K31 section lowers it per command)
 export SUPERH_TEST_DISK_FREE_GB=500
+# issue #34: same for memory (mem_min_available_gb auto = 10% of MemTotal, at most 4G)
+export SUPERH_TEST_MEM_AVAIL_GB=64 SUPERH_TEST_MEM_TOTAL_GB=128
 trap 'rm -rf "$TMP"' EXIT
 PROJ="$TMP/proj"
 mkdir -p "$PROJ"
@@ -98,6 +108,21 @@ esac
 # "implementation"
 case "$MODE" in
   conflict) printf 'shared line from %s\n' "$KEY" > src/shared.txt ;;
+  migration)  # issue #35: takes the next migration number it sees on its own base
+    mkdir -p db/migrations
+    N="$(ls db/migrations | sed -n 's/^\([0-9]\{6\}\)_.*/\1/p' | sort | tail -1)"
+    NN="$(printf '%06d' $((10#${N:-0} + 1)))"; STEM="${NN}_${KEY//-/_}"
+    printf 'create table t;\n' > "db/migrations/$STEM.up.sql"
+    printf 'drop table t;\n' > "db/migrations/$STEM.down.sql"
+    printf 'code for %s, migration %s\n' "$KEY" "$STEM" > "src/$KEY.txt" ;;
+  submod)  # issue #36: the change lives in a submodule too; the manifest records its commit
+    SUB="$(git rev-parse HEAD:vendor/up)"
+    git -C "$SUPERH_MAIN_ROOT/vendor/up" worktree add -q -b "story/$KEY" "$PWD/vendor/up" "$SUB"
+    printf 'upstream change for %s\n' "$KEY" > "vendor/up/$KEY.txt"
+    git -C vendor/up add -A && git -C vendor/up commit -qm "upstream: $KEY"
+    git add vendor/up
+    printf 'upstream: %s\n' "$(git -C vendor/up rev-parse HEAD)" > compat.txt
+    printf 'code for %s\n' "$KEY" > "src/$KEY.txt" ;;
   *)        printf 'code for %s\n' "$KEY" > "src/$KEY.txt" ;;
 esac
 # bmad-build-auto touching the shared ledgers
@@ -1398,6 +1423,426 @@ cfg_set verify_command "''"
 OUT="$($SH integrate 9-83-dk-d)"; RC=$?
 [ $RC -eq 0 ] && ok "K23 room again: a manual integrate merges the held lane" || { bad "K23 rc=$RC"; echo "$OUT"; }
 cfg_set max_slots 2
+
+echo "== K33: folded story_dependencies, repeated merge conflicts (issue #33)"
+lane_edit 9-80-dk-a 'd["phase"] = "done"'; lane_edit 9-83-dk-d 'd["phase"] = "done"'
+python3 - "$ART/sprint-status.yaml" <<'PY2'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+t = t.replace("development_status:\n", "development_status:\n  9-90-cf-a: backlog\n  9-92-dep-x: backlog\n", 1)
+# what BMad's retrospective sprint_status.py writes back (ruamel, width 80): the tail of the list on a second line
+t = t.replace("story_dependencies:\n", "story_dependencies:\n  9-90-cf-a: []\n"
+              "  9-92-dep-x: [9-80-dk-a, 9-83-dk-d, 9-80-dk-a, 9-83-dk-d, 9-80-dk-a, 9-83-dk-d, \n"
+              "        9-90-cf-a]\n", 1)
+open(p, "w", encoding="utf-8").write(t)
+PY2
+git add -A >/dev/null; git commit -qm "fixture: folded deps, conflict story"
+$SH plan --json | jget '[s for s in d["stories"] if s["key"]=="9-92-dep-x"][0]["reasons"]' | grep -q '等待依赖 9-90-cf-a' \
+    && ok "K33a a prerequisite on the folded second line is not dropped" || { bad "K33a"; $SH plan; }
+SSP="python3 .claude/harness/scripts/sprint-status.py"
+OUT="$($SSP flatten-deps --check 2>&1)"; RC=$?
+[ $RC -eq 3 ] && echo "$OUT" | grep -qx 'DEPS_UNFOLDED=9-92-dep-x' && ok "K33b flatten-deps --check reports the folded list" || { bad "K33b rc=$RC"; echo "$OUT"; }
+$SSP flatten-deps >/dev/null 2>&1
+grep -qx '  9-92-dep-x: \[9-80-dk-a, 9-83-dk-d, 9-80-dk-a, 9-83-dk-d, 9-80-dk-a, 9-83-dk-d, 9-90-cf-a\]' "$ART/sprint-status.yaml" \
+    && ok "K33c flatten-deps joins it back onto one line" || { bad "K33c"; grep -A2 9-92-dep-x "$ART/sprint-status.yaml"; }
+git checkout -q -- "$ART/sprint-status.yaml"
+cp "$ART/sprint-status.yaml" "$TMP/ss.bak"
+python3 - "$ART/sprint-status.yaml" <<'PY2'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+t = t.replace("  9-90-cf-a: []\n", "  9-90-cf-a: []\n      stray continuation\n", 1)
+open(p, "w", encoding="utf-8").write(t)
+PY2
+OUT="$($SH tick)"; RC=$?
+[ $RC -eq 1 ] && echo "$OUT" | grep -q '^REASON=sprint-status.yaml 的 story_dependencies 读不懂：.*stray continuation' \
+    && ok "K33d a line the parser can't place halts tick instead of dropping a dependency" || { bad "K33d rc=$RC"; echo "$OUT"; }
+OUT="$($SSP next 2>&1)"; RC=$?
+[ $RC -eq 1 ] && echo "$OUT" | grep -q 'story_dependencies 读不懂' \
+    && ok "K33e sprint-status.py next stops too (it used to read it as 'no dependencies')" || { bad "K33e rc=$RC"; echo "$OUT"; }
+cp "$TMP/ss.bak" "$ART/sprint-status.yaml"
+# conflict #1 on src/shared.txt
+echo conflict > .fake-mode-9-90-cf-a
+$SH prepare 9-90-cf-a >/dev/null
+printf 'sprint edit 2\n' > src/shared.txt && git commit -qam "hotfix 2 on sprint"
+$SH launch 9-90-cf-a >/dev/null
+OUT="$($SH integrate 9-90-cf-a)"; RC=$?
+[ $RC -eq 3 ] && echo "$OUT" | grep -qx 'CONFLICT_ATTEMPT=1' && echo "$OUT" | grep -qx 'MERGE_FIX=allowed' \
+    && echo "$OUT" | grep -q '^CONFLICT_COMMIT=.* hotfix 2 on sprint' \
+    && ok "K33f first conflict: attempt 1, merge-fix allowed, the sprint commit that touched the file listed" || { bad "K33f rc=$RC"; echo "$OUT"; }
+OUT="$($SH integrate 9-90-cf-a)"; RC=$?
+[ $RC -eq 3 ] && echo "$OUT" | grep -qx 'CONFLICT_ATTEMPT=1' && echo "$OUT" | grep -qx 'MERGE_FIX=person' \
+    && ok "K33g same rebase still unresolved → person, not a second merge-fix" || { bad "K33g rc=$RC"; echo "$OUT"; }
+WT="$TMP/wt/9-90-cf-a"
+printf 'sprint edit 2\nshared line from 9-90-cf-a\n' > "$WT/src/shared.txt"
+git -C "$WT" add src/shared.txt && GIT_EDITOR=true git -C "$WT" -c core.hooksPath=/dev/null rebase --continue >/dev/null 2>&1
+# meanwhile another lane is merged and appends to the same file
+BEFORE_B="$(git rev-parse HEAD)"
+printf 'sprint edit 2\nline from 9-91-cf-b\n' > src/shared.txt && git commit -qam "feat(9-91-cf-b): implement"
+python3 - "$LANES/9-91-cf-b.json" "$BEFORE_B" "$(git rev-parse HEAD)" "$TMP/wt/9-91-cf-b" <<'PY2'
+import json, sys
+json.dump({"key": "9-91-cf-b", "phase": "done", "onto": sys.argv[2], "merged_head": sys.argv[3],
+           "worktree": sys.argv[4], "branch": "story/9-91-cf-b", "sprint_branch": "sprint"}, open(sys.argv[1], "w"))
+PY2
+OUT="$($SH integrate 9-90-cf-a)"; RC=$?
+[ $RC -eq 3 ] && echo "$OUT" | grep -qx 'CONFLICT_ATTEMPT=2' && echo "$OUT" | grep -qx 'CONFLICT_WITH=9-91-cf-b' \
+    && echo "$OUT" | grep -qx 'MERGE_FIX=allowed' \
+    && ok "K33h conflict again after another lane touched the file: attempt 2, with 9-91-cf-b, merge-fix allowed" || { bad "K33h rc=$RC"; echo "$OUT"; }
+$SH board | grep -q '合流冲突（第 2 次，和 9-91-cf-b 冲突）' && ok "K33i board says which attempt and with whom" || { bad "K33i"; $SH board; }
+OUT="$($SH integrate 9-90-cf-a)"
+echo "$OUT" | grep -qx 'MERGE_FIX=person' && $SH board | grep -q '第 2 次，和 9-91-cf-b 冲突；需要人处理' \
+    && ok "K33j unresolved again → person" || { bad "K33j"; echo "$OUT"; }
+$SH abandon 9-90-cf-a --yes >/dev/null
+rm -f .fake-mode-9-90-cf-a "${LANES:?}/9-91-cf-b.json"
+
+echo "== K34: memory, build slots, keep patches (issue #34)"
+python3 - "$ART/sprint-status.yaml" <<'PY2'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+t = t.replace("development_status:\n", "development_status:\n  9-93-mm-a: backlog\n  9-94-mm-b: backlog\n  9-95-mm-c: backlog\n", 1)
+t = t.replace("story_dependencies:\n", "story_dependencies:\n  9-93-mm-a: []\n  9-94-mm-b: []\n  9-95-mm-c: []\n", 1)
+open(p, "w", encoding="utf-8").write(t)
+PY2
+git add -A >/dev/null; git commit -qm "fixture: memory stories"
+cfg_set max_slots 4
+[ "$($SH mem --json | jget 'd["min_available_gb"]')" = "4.0" ] && SUPERH_TEST_MEM_TOTAL_GB=19 $SH mem | grep -qx 'MIN_AVAILABLE=1.9G' \
+    && ok "K34a mem_min_available_gb auto = 10% of MemTotal, at most 4G" || { bad "K34a"; $SH mem; }
+MLOW() { SUPERH_TEST_MEM_AVAIL_GB=1 "$@"; }
+T="$(MLOW $SH tick)"
+[ "$(echo "$T" | jget 'd["launch"]')" = "[]" ] && [ "$(echo "$T" | jget 'd["memory"]["ok"]')" = "False" ] \
+    && [ "$(echo "$T" | jget 'd["next_action"]')" = "mem-wait" ] \
+    && ok "K34b low memory: nothing launched, next_action=mem-wait" || { bad "K34b"; echo "$T" | head -30; }
+MLOW $SH board | grep -q '内存吃紧' && ok "K34c board says why" || bad "K34c"
+$SH prepare 9-93-mm-a >/dev/null
+OUT="$(MLOW $SH launch 9-93-mm-a)"; RC=$?
+[ $RC -eq 5 ] && echo "$OUT" | grep -qx 'STATUS=mem-low' && [ "$(stage_of 9-93-mm-a)" = "queued" ] \
+    && ok "K34d launch refuses on low memory, lane stays queued" || { bad "K34d rc=$RC"; echo "$OUT"; }
+# two workers vanish without a report while memory was low (the launcher went with them)
+for K in 9-93-mm-a 9-94-mm-b; do
+  [ "$K" = 9-94-mm-b ] && $SH prepare $K >/dev/null
+  lane_edit $K 'd["phase"] = "launched"; d["attempts"] = 1'
+  python3 - "$LANES/$K.proc.json" "$LANES/$K.mem.json" "$K" <<'PY2'
+import json, sys, time
+proc, mem, key = sys.argv[1:4]
+json.dump({"key": key, "attempt": 1, "pid": 999999, "pid_start": "x", "exit_code": None}, open(proc, "w"))
+now = time.time()
+json.dump({"key": key, "attempt": 1, "samples": [[now - 30, 6.0], [now - 20, 2.5], [now - 10, 0.4]], "total_gb": 19}, open(mem, "w"))
+PY2
+done
+[ "$(stage_of 9-93-mm-a)" = "reclaimed" ] && [ "$(stage_of 9-94-mm-b)" = "reclaimed" ] \
+    && ok "K34e lost worker + low memory in its last samples → reclaimed, not crashed" || bad "K34e $(stage_of 9-93-mm-a)"
+T="$($SH tick)"
+[ "$(echo "$T" | jget 'd["mem_retry"]')" = "['9-93-mm-a']" ] && [ "$(echo "$T" | jget 'd["next_action"]')" = "mem-retry" ] \
+    && [ "$(echo "$T" | jget 'd["launch"]')" = "[]" ] \
+    && ok "K34f memory back: one reclaimed lane at a time, ahead of new stories" || { bad "K34f"; echo "$T" | head -40; }
+[ "$(MLOW $SH tick | jget 'd["mem_retry"]')" = "[]" ] && ok "K34g not while memory is still low" || bad "K34g"
+OUT="$($SH retry 9-93-mm-a)"
+[ "$(lane_get 9-93-mm-a 'd["mem_retries"]')" = "1" ] && [ "$(stage_of 9-93-mm-a)" = "queued" ] \
+    && ok "K34h retry requeues it and counts the retry" || { bad "K34h"; echo "$OUT"; }
+T="$($SH tick)"
+[ "$(echo "$T" | jget 'd["mem_retry"]')" = "[]" ] && [ "$(echo "$T" | jget 'd["mem_retry_warmup"]')" = "['9-93-mm-a']" ] \
+    && [ "$(echo "$T" | jget 'd["next_action"]')" = "launch" ] && [ "$(echo "$T" | jget 'd["queued"]')" = "['9-93-mm-a']" ] \
+    && ok "K34i the next one waits while the first is warming up; the requeued one launches" || { bad "K34i"; echo "$T" | head -40; }
+OUT="$($SH mem-wait --timeout 0.5 --interval 0.1)"
+echo "$OUT" | grep -qx 'STATUS=timeout' && echo "$OUT" | grep -q '还在启动观察期' && ok "K34j mem-wait times out during the warm-up" || { bad "K34j"; echo "$OUT"; }
+lane_edit 9-93-mm-a 'd["mem_retry_at"] = "2020-01-01T00:00:00Z"'
+OUT="$($SH mem-wait --timeout 5 --interval 0.1)"
+echo "$OUT" | grep -qx 'STATUS=ok' && [ "$($SH tick | jget 'd["mem_retry"]')" = "['9-94-mm-b']" ] \
+    && ok "K34k after the warm-up mem-wait returns and the next lane is offered" || { bad "K34k"; echo "$OUT"; }
+lane_edit 9-94-mm-b 'd["mem_retries"] = 2'
+[ "$($SH tick | jget 'd["mem_retry"]')" = "[]" ] && $SH tick | jget '[a["stage"] for a in d["attention"] if a["key"]=="9-94-mm-b"]' | grep -q reclaimed \
+    && ok "K34l after MAX_MEM_RETRIES it is left to a person" || bad "K34l"
+# a worker that exits with a signal other than SIGKILL is not a reclaim
+python3 - "$LANES/9-94-mm-b.proc.json" <<'PY2'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["exit_code"] = -15; json.dump(d, open(p, "w"))
+PY2
+[ "$(stage_of 9-94-mm-b)" = "failed" ] && ok "K34m SIGTERM, not SIGKILL → not reclaimed" || bad "K34m $(stage_of 9-94-mm-b)"
+python3 - "$LANES/9-94-mm-b.proc.json" <<'PY2'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["exit_code"] = -9; json.dump(d, open(p, "w"))
+PY2
+[ "$(stage_of 9-94-mm-b)" = "reclaimed" ] && ok "K34n SIGKILL with low memory → reclaimed" || bad "K34n $(stage_of 9-94-mm-b)"
+$SH abandon 9-93-mm-a --yes >/dev/null; $SH abandon 9-94-mm-b --yes >/dev/null
+# build slots
+OUT="$($SH build-slot -- sh -c 'echo "slot=${SUPERH_BUILD_SLOT:-none}"; exit 7')"; RC=$?
+[ $RC -eq 7 ] && [ "$OUT" = "slot=none" ] && ok "K34o build_slots=0: build-slot just runs the command, exit code passed on" || { bad "K34o rc=$RC"; echo "$OUT"; }
+cfg_set build_slots 1
+$SH prepare 9-95-mm-c >/dev/null
+( cd "$TMP/wt/9-95-mm-c" && exec $SH build-slot -- sh -c "echo held > $TMP/bs1; while [ ! -f $TMP/bs-go ]; do sleep 0.1; done" ) &
+BS1=$!
+wait_for 20 test -f "$TMP/bs1" || bad "K34p setup: first build-slot never ran"
+( cd "$TMP/wt/9-95-mm-c" && exec $SH build-slot -- sh -c "echo second > $TMP/bs2" ) 2>"$TMP/bs2.err" &
+BS2=$!
+wait_for 20 grep -q '等编译令牌' "$TMP/bs2.err"
+[ ! -f "$TMP/bs2" ] && grep -q '等编译令牌' "$TMP/bs2.err" && $SH tick | jget 'd["build_slots"]["waiting"][0]["key"]' | grep -qx 9-95-mm-c \
+    && $SH tick | jget 'd["build_slots"]["holders"][0]["key"]' | grep -qx 9-95-mm-c \
+    && $SH board | grep -q '编译令牌 1/1' \
+    && ok "K34p build_slots=1: the second build waits; tick and board show holder and waiter by lane" || { bad "K34p"; cat "$TMP/bs2.err"; $SH tick | jget 'd["build_slots"]'; }
+OUT="$(cd "$TMP/wt/9-95-mm-c" && SUPERH_BUILD_SLOT=0 $SH build-slot -- echo nested)"
+[ "$OUT" = "nested" ] && ok "K34q a nested build-slot (slot already held) passes straight through" || bad "K34q $OUT"
+touch "$TMP/bs-go"; wait $BS1; wait $BS2
+[ -f "$TMP/bs2" ] && ok "K34r the waiter runs once the slot is free" || bad "K34r"
+( exec $SH build-slot -- sh -c "echo held > $TMP/bs3; while [ ! -f $TMP/bs-go2 ]; do sleep 0.1; done" ) & BS3=$!
+wait_for 20 test -f "$TMP/bs3" || bad "K34s setup: holder never ran"
+cfg_set verify_command "'echo verify-ran'"
+python3 -u - "$SCRIPTS" "$TMP/wt/9-95-mm-c" > "$TMP/bsv.out" 2>&1 <<'PY2' &
+import sys
+sys.path.insert(0, sys.argv[1])
+import superh
+from pathlib import Path
+ctx = superh.Ctx()
+lane = ctx.lane("9-95-mm-c"); lane["rebased"] = True
+print(superh._run_verify(ctx, lane, Path(sys.argv[2])), flush=True)
+PY2
+BSV=$!
+wait_for 20 grep -q '^BUILD_SLOT=waiting' "$TMP/bsv.out"
+grep -q '^BUILD_SLOT=waiting' "$TMP/bsv.out" && ! grep -q passed "$TMP/bsv.out" \
+    && ok "K34s integrate's verify_command waits for a build slot too" || { bad "K34s"; cat "$TMP/bsv.out"; }
+touch "$TMP/bs-go2"; wait $BS3; wait $BSV
+grep -q "'status': 'passed'" "$TMP/bsv.out" && ok "K34t ...and runs once it has one" || { bad "K34t"; cat "$TMP/bsv.out"; }
+cfg_set verify_command "''"
+P="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import superh; c=superh.Ctx(); print(superh.render_worker_prompt(c, c.lane("9-95-mm-c"), 1))' "$SCRIPTS")"
+echo "$P" | grep -q 'build-slot -- <命令>' && ! echo "$P" | grep -q '{{RUNTIME_NOTES}}' \
+    && ok "K34u worker prompt carries the build-slot rule when build_slots is set" || { bad "K34u"; echo "$P" | grep -n -A3 '额外约定'; }
+OUT="$(cd "$TMP/wt/9-95-mm-c" && SUPERH_BUILD_SLOTS=1 python3 .claude/harness/scripts/harness-prompt-suffix.py build)"
+echo "$OUT" | grep -q '编译令牌（super-harness build_slots: 1）' && ok "K34v sub-agent suffix carries it too" || { bad "K34v"; echo "$OUT" | head; }
+cfg_set build_slots 0
+# keep-patch
+KWT="$TMP/wt/9-95-mm-c"
+git -C "$KWT" tag harness/9-95-mm-c/start
+printf 'first implementation\n' > "$KWT/src/9-95-mm-c.txt"
+printf 'spec\n' > "$KWT/$ART/spec-9-95-mm-c.md"
+OUT="$(cd "$KWT" && $SH keep-patch 9-95-mm-c)"
+KP="$LANES/9-95-mm-c.keep-1.patch"
+echo "$OUT" | grep -qx "KEEP_PATCH=$(cd "$LANES" && pwd -P)/9-95-mm-c.keep-1.patch" && grep -q 'first implementation' "$KP" && ! grep -q 'spec-9-95-mm-c' "$KP" \
+    && [ -z "$(git -C "$KWT" diff --cached --name-only)" ] \
+    && ok "K34w keep-patch saves the tree (untracked too, spec left out) next to the lane records, index untouched" || { bad "K34w"; echo "$OUT"; }
+git -C "$KWT" clean -qfd -- src "$ART"
+lane_edit 9-95-mm-c 'd["phase"] = "launched"; d["attempts"] = 1'
+python3 - "$LANES/9-95-mm-c.result.json" "$LANES/9-95-mm-c.proc.json" <<'PY2'
+import json, sys
+json.dump({"key": "9-95-mm-c", "attempt": 1, "status": "blocked", "summary": "x"}, open(sys.argv[1], "w"))
+json.dump({"key": "9-95-mm-c", "attempt": 1, "pid": 999999, "pid_start": "x", "exit_code": 0}, open(sys.argv[2], "w"))
+PY2
+OUT="$($SH retry 9-95-mm-c)"
+P="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import superh; c=superh.Ctx(); print(superh.render_worker_prompt(c, c.lane("9-95-mm-c"), 2))' "$SCRIPTS")"
+echo "$OUT" | grep -q "^KEEP_PATCH=.*/9-95-mm-c.keep-1.patch（工作树里没有" && echo "$P" | grep -q "bad_spec 回环的 KEEP 补丁" \
+    && ok "K34x retry and the next worker prompt point at a keep patch whose changes are gone" || { bad "K34x"; echo "$OUT"; }
+$SH abandon 9-95-mm-c --yes >/dev/null
+cfg_set max_slots 2
+
+add_stories() {  # add_stories <key>... — backlog, no dependencies
+python3 - "$ART/sprint-status.yaml" "$@" <<'PY2'
+import sys
+p, keys = sys.argv[1], sys.argv[2:]
+t = open(p, encoding="utf-8").read()
+t = t.replace("development_status:\n", "development_status:\n" + "".join(f"  {k}: backlog\n" for k in keys), 1)
+t = t.replace("story_dependencies:\n", "story_dependencies:\n" + "".join(f"  {k}: []\n" for k in keys), 1)
+open(p, "w", encoding="utf-8").write(t)
+PY2
+}
+cfg_drop() {  # cfg_drop <key>... — remove top-level keys (and their nested blocks) from parallel.yaml
+python3 - .claude/harness/parallel.yaml "$@" <<'PY2'
+import sys
+p, keys = sys.argv[1], sys.argv[2:]
+out, skip = [], False
+for l in open(p, encoding="utf-8").read().splitlines():
+    if l and not l.startswith((" ", "\t")):
+        skip = any(l.startswith(k + ":") for k in keys)
+    if not skip:
+        out.append(l)
+open(p, "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY2
+}
+
+echo "== K35: shared sequence numbers (issue #35)"
+add_stories 9-71-sq-a 9-72-sq-b
+mkdir -p db/migrations && printf 'init\n' > db/migrations/000004_init.up.sql
+git add -A >/dev/null; git commit -qm "fixture: sequence stories"
+cat >> .claude/harness/parallel.yaml <<'EOF2'
+sequences:
+  migrations: 'db/migrations/*.sql'
+EOF2
+cfg_set sequence_renumber_command "'echo \"\$SUPERH_RENUMBER\" > $TMP/renum.log; echo \"\$SUPERH_RENUMBER_FILES\" >> $TMP/renum.log'"
+echo migration > .fake-mode-9-71-sq-a; echo migration > .fake-mode-9-72-sq-b
+for K in 9-71-sq-a 9-72-sq-b; do ready_lane $K || bad "K35 setup $K"; done
+P="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import superh; c=superh.Ctx(); print(superh.render_worker_prompt(c, c.lane("9-72-sq-b"), 1))' "$SCRIPTS")"
+echo "$P" | grep -q 'migrations（`db/migrations/\*.sql`）现在最大是 4' && ok "K35a worker prompt names the shared sequence and its current top" || { bad "K35a"; echo "$P" | grep -n -A2 '递增编号'; }
+OUT="$($SH integrate 9-71-sq-a)"; RC=$?
+[ $RC -eq 0 ] && ! echo "$OUT" | grep -q RENUMBERED && git cat-file -e HEAD:db/migrations/000005_9_71_sq_a.up.sql \
+    && ok "K35b the first lane keeps its number" || { bad "K35b rc=$RC"; echo "$OUT"; }
+OUT="$($SH integrate 9-72-sq-b)"; RC=$?
+[ $RC -eq 0 ] && echo "$OUT" | grep -qx 'RENUMBERED=migrations db/migrations/000005_9_72_sq_b.up.sql → db/migrations/000006_9_72_sq_b.up.sql' \
+    && git cat-file -e HEAD:db/migrations/000006_9_72_sq_b.down.sql && ! git cat-file -e HEAD:db/migrations/000005_9_72_sq_b.up.sql 2>/dev/null \
+    && ok "K35c the second lane's files move behind the first (up and down together)" || { bad "K35c rc=$RC"; echo "$OUT"; }
+git show HEAD:src/9-72-sq-b.txt | grep -q 'migration 000006_9_72_sq_b' && echo "$OUT" | grep -qx 'RENUMBER_REF=src/9-72-sq-b.txt' \
+    && ok "K35d references to the old file name in the lane's own files follow" || { bad "K35d"; git show HEAD:src/9-72-sq-b.txt; }
+head -1 "$TMP/renum.log" | grep -qx '000005 000006' && [ "$(grep -c '^000005 000006$' "$TMP/renum.log")" = 1 ] \
+    && grep -q 'db/migrations/000005_9_72_sq_b.up.sql db/migrations/000006_9_72_sq_b.up.sql' "$TMP/renum.log" \
+    && git log --format=%s -4 | grep -qx 'chore(9-72-sq-b): renumber migrations 000005→000006 after lanes merged first' \
+    && ok "K35e sequence_renumber_command gets the mapping; the renumber is a commit on the lane" || { bad "K35e"; cat "$TMP/renum.log"; git log --oneline -4; }
+# the renumber hook fails: the lane goes back to how the worker left it and is held
+add_stories 9-79-sq-c 9-70-sq-d
+git add -A >/dev/null; git commit -qm "fixture: two more sequence stories"
+echo migration > .fake-mode-9-79-sq-c; echo migration > .fake-mode-9-70-sq-d
+for K in 9-79-sq-c 9-70-sq-d; do ready_lane $K || bad "K35 setup $K"; done
+$SH integrate 9-79-sq-c >/dev/null || bad "K35 setup integrate 9-79-sq-c"
+BEFORE="$(git rev-parse story/9-70-sq-d)"
+cfg_set sequence_renumber_command "'echo boundary list not updated >&2; exit 3'"
+OUT="$($SH integrate 9-70-sq-d)"; RC=$?
+[ $RC -eq 1 ] && echo "$OUT" | grep -qx 'HOLD_KIND=sequence' && echo "$OUT" | grep -q 'boundary list not updated' \
+    && [ "$(git rev-parse story/9-70-sq-d)" = "$BEFORE" ] && [ -z "$(git -C "$TMP/wt/9-70-sq-d" status --porcelain)" ] \
+    && ok "K35f renumber hook fails → held (sequence), lane back where the worker left it" || { bad "K35f rc=$RC"; echo "$OUT"; }
+cfg_set sequence_renumber_command "''"
+OUT="$($SH integrate 9-70-sq-d)"; RC=$?
+[ $RC -eq 0 ] && git cat-file -e HEAD:db/migrations/000008_9_70_sq_d.up.sql \
+    && ok "K35g after the fix a manual integrate renumbers and merges (000007 taken → 000008)" || { bad "K35g rc=$RC"; echo "$OUT"; git ls-tree --name-only HEAD db/migrations/; }
+for K in 9-71-sq-a 9-72-sq-b 9-79-sq-c 9-70-sq-d; do lane_edit $K 'd["phase"] = "done"'; rm -f .fake-mode-$K; done
+cfg_drop sequences sequence_renumber_command
+
+echo "== K36: submodules (issue #36)"
+git init -q -b main "$TMP/upstream"
+git -C "$TMP/upstream" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m "upstream init"
+git -c protocol.file.allow=always submodule add -q "$TMP/upstream" vendor/up
+for c in "user.email t@example.com" "user.name Tester" "commit.gpgsign false"; do git -C vendor/up config $c; done
+printf 'upstream: %s\n' "$(git -C vendor/up rev-parse HEAD)" > compat.txt
+add_stories 9-73-sm-a 9-74-sm-b 9-75-mr-c
+git add -A >/dev/null; git commit -qm "fixture: submodule"
+cat >> .claude/harness/parallel.yaml <<'EOF2'
+submodules:
+  vendor/up: main
+submodule_manifests:
+  vendor/up: [compat.txt]
+EOF2
+cfg_set submodule_check_command "'grep -qx \"upstream: \$(git -C vendor/up rev-parse HEAD)\" compat.txt'"
+echo submod > .fake-mode-9-73-sm-a; echo submod > .fake-mode-9-74-sm-b
+for K in 9-73-sm-a 9-74-sm-b; do ready_lane $K || { bad "K36 setup $K"; cat "$TMP/wt/$K"/.git 2>/dev/null; }; done
+OUT="$($SH integrate 9-73-sm-a)"; RC=$?
+LA="$(git rev-parse HEAD:vendor/up)"
+[ $RC -eq 0 ] && echo "$OUT" | grep -qx "SUBMODULE_MAINLINE=vendor/up main → ${LA:0:12}" && echo "$OUT" | grep -q '^SUBMODULE_UPDATED=vendor/up' \
+    && [ -z "$(git status --porcelain)" ] \
+    && ok "K36a after the ff the submodule mainline moves forward and the main checkout follows (main worktree clean)" || { bad "K36a rc=$RC"; echo "$OUT"; git status --short; }
+OUT="$($SH integrate 9-74-sm-b)"; RC=$?
+M="$(git rev-parse HEAD:vendor/up)"
+[ $RC -eq 0 ] && echo "$OUT" | grep -q '^SUBMODULE_MERGED=vendor/up ' && [ "$(git -C vendor/up rev-list --parents -n1 "$M" | wc -w)" = 3 ] \
+    && git -C vendor/up merge-base --is-ancestor "$LA" "$M" \
+    && ok "K36b gitlink conflict resolved by a merge in the submodule, no merge-fix agent" || { bad "K36b rc=$RC"; echo "$OUT"; }
+git show HEAD:compat.txt | grep -qx "upstream: $M" && ok "K36c the manifest points at the merge" || { bad "K36c"; git show HEAD:compat.txt; }
+[ "$(git -C vendor/up rev-parse main)" = "$M" ] && [ -z "$(git status --porcelain)" ] \
+    && ok "K36d submodule mainline fast-forwarded to the merge, main worktree clean" || { bad "K36d"; git status --short; }
+[ "$(git -C vendor/up rev-parse story/9-74-sm-b)" = "$M" ] && [ "$(git -C "$TMP/wt/9-74-sm-b/vendor/up" rev-parse HEAD)" = "$M" ] \
+    && ok "K36e the lane's own submodule branch and checkout moved to the merge" || bad "K36e"
+echo "$OUT" | grep -qx 'SUBMODULE_CHECK=ok' && ok "K36f submodule_check_command ran after the auto-merge" || { bad "K36f"; echo "$OUT"; }
+lane_edit 9-73-sm-a 'd["phase"] = "done"'; lane_edit 9-74-sm-b 'd["phase"] = "done"'
+OUT="$($SH cleanup 9-73-sm-a)"
+echo "$OUT" | grep -qx 'SUBMODULE_BRANCH_DELETED=vendor/up story/9-73-sm-a' && ! git -C vendor/up rev-parse -q --verify story/9-73-sm-a >/dev/null \
+    && ok "K36g cleanup deletes the lane's submodule branch once it is in the mainline" || { bad "K36g"; echo "$OUT"; }
+git -C vendor/up branch story/9-70-old "$LA"   # left behind by an earlier round
+OUT="$($SH submodule-branches)"
+echo "$OUT" | grep -qx 'MERGED=vendor/up story/9-70-old' && echo "$OUT" | grep -q '^IN_USE=vendor/up story/9-74-sm-b' \
+    && $SH submodule-branches --prune | grep -qx 'SUBMODULE_BRANCH_DELETED=vendor/up story/9-70-old' \
+    && ! git -C vendor/up rev-parse -q --verify story/9-70-old >/dev/null \
+    && ok "K36h submodule-branches lists and prunes merged lane branches left behind, skips ones still checked out" || { bad "K36h"; echo "$OUT"; }
+# a real code conflict inside the submodule is left for the merge-fix agent
+add_stories 9-68-sx-a 9-69-sx-b
+git add -A >/dev/null; git commit -qm "fixture: submodule code conflict stories"
+echo submod > .fake-mode-9-68-sx-a; echo submod > .fake-mode-9-69-sx-b
+for K in 9-68-sx-a 9-69-sx-b; do ready_lane $K || bad "K36 setup $K"; done
+$SH integrate 9-68-sx-a >/dev/null || bad "K36 setup integrate 9-68-sx-a"
+SXA="$(git rev-parse HEAD:vendor/up)"
+# give both submodule commits the same file with different content: amend lane b's submodule commit
+WB="$TMP/wt/9-69-sx-b"
+git -C vendor/up show "$SXA:9-68-sx-a.txt" >/dev/null 2>&1 || bad "K36 setup: lane a's submodule file"
+printf 'other content\n' > "$WB/vendor/up/9-68-sx-a.txt"
+git -C "$WB/vendor/up" add -A && git -C "$WB/vendor/up" commit -qm "upstream: clash" && git -C "$WB" add vendor/up \
+    && printf 'upstream: %s\n' "$(git -C "$WB/vendor/up" rev-parse HEAD)" > "$WB/compat.txt" && git -C "$WB" add compat.txt \
+    && git -C "$WB" commit -qm "feat(9-69-sx-b): clash in the submodule"
+OUT="$($SH integrate 9-69-sx-b)"; RC=$?
+[ $RC -eq 3 ] && echo "$OUT" | grep -q '^SUBMODULE_CONFLICT=vendor/up 子模块里两边改了同一处代码：9-68-sx-a.txt' \
+    && echo "$OUT" | grep -qx 'CONFLICT_FILE=vendor/up' && echo "$OUT" | grep -qx 'MERGE_FIX=allowed' \
+    && ok "K36j a code conflict inside the submodule goes to the merge-fix agent" || { bad "K36j rc=$RC"; echo "$OUT"; }
+$SH abandon 9-69-sx-b --yes >/dev/null
+lane_edit 9-68-sx-a 'd["phase"] = "done"'
+cfg_drop submodules submodule_manifests submodule_check_command
+rm -f .fake-mode-9-73-sm-a .fake-mode-9-74-sm-b .fake-mode-9-68-sx-a .fake-mode-9-69-sx-b
+# the merge-fix agent rebased the lane by hand onto a newer sprint head: integrate uses that base
+echo conflict > .fake-mode-9-75-mr-c
+ready_lane 9-75-mr-c || bad "K36 setup 9-75-mr-c"
+printf 'sprint edit 3\n' > src/shared.txt && git commit -qam "hotfix 3 on sprint"
+$SH integrate 9-75-mr-c >/dev/null
+printf 'x\n' > src/unrelated-k36.txt && git add src/unrelated-k36.txt && git commit -qm "another lane merged meanwhile"
+S2="$(git rev-parse HEAD)"
+WT="$TMP/wt/9-75-mr-c"
+git -C "$WT" rebase --abort
+git -C "$WT" -c core.hooksPath=/dev/null rebase sprint >/dev/null 2>&1
+printf 'sprint edit 3\nshared line from 9-75-mr-c\n' > "$WT/src/shared.txt"
+for f in $(git -C "$WT" diff --name-only --diff-filter=U); do
+  case "$f" in src/shared.txt) ;; *) git -C "$WT" checkout -q --ours -- "$f";; esac
+  git -C "$WT" add -- "$f"
+done
+GIT_EDITOR=true git -C "$WT" -c core.hooksPath=/dev/null rebase --continue >/dev/null 2>&1
+while git -C "$WT" status | grep -q 'rebase in progress'; do
+  for f in $(git -C "$WT" diff --name-only --diff-filter=U); do git -C "$WT" checkout -q --ours -- "$f"; git -C "$WT" add -- "$f"; done
+  GIT_EDITOR=true git -C "$WT" -c core.hooksPath=/dev/null rebase --continue >/dev/null 2>&1 || break
+done
+OUT="$($SH integrate 9-75-mr-c)"; RC=$?
+[ $RC -eq 0 ] && echo "$OUT" | grep -q "^NOTE=lane 被手工 rebase 到了更新的 sprint 分支提交上" && [ "$(lane_get 9-75-mr-c 'd["onto"]')" = "$S2" ] \
+    && [ "$(git rev-parse harness/9-75-mr-c/start)" = "$S2" ] \
+    && ok "K36i a lane rebased by hand onto a newer sprint head: onto and start follow it, no ledger hold" || { bad "K36i rc=$RC"; echo "$OUT"; }
+lane_edit 9-75-mr-c 'd["phase"] = "done"'
+rm -f .fake-mode-9-75-mr-c
+
+echo "== K37: load flakes (issue #37)"
+add_stories 9-76-fl-a
+git add -A >/dev/null; git commit -qm "fixture: flaky story"
+ready_lane 9-76-fl-a || bad "K37 setup"
+OUT="$(cd "$TMP/wt/9-76-fl-a" && $SH flaky --test 'events::tests::waits_for_event' --excerpt $'thread panicked\ntimed out after 2s waiting for event')"
+echo "$OUT" | grep -qx 'KEY=9-76-fl-a' && echo "$OUT" | grep -qx 'FLAKY=events::tests::waits_for_event' && echo "$OUT" | grep -q '^LOADAVG=[0-9]' \
+    && ok "K37a flaky records the test, finds the story from the worktree, takes the load average" || { bad "K37a"; echo "$OUT"; }
+OUT="$($SH integrate 9-76-fl-a)"; RC=$?
+[ $RC -eq 0 ] && echo "$OUT" | grep -q '^FLAKY_RECORDED=1 ' && git show "HEAD:$ART/spec-9-76-fl-a.md" | grep -q '负载抖动记录' \
+    && git show "HEAD:$ART/spec-9-76-fl-a.md" | grep -q 'events::tests::waits_for_event.*timed out after 2s' \
+    && ok "K37b integrate writes the table into the spec before the ff" || { bad "K37b rc=$RC"; echo "$OUT"; }
+lane_edit 9-76-fl-a 'd["phase"] = "done"'
+OUT="$($SH flaky 9-77-other --test 'events::tests::waits_for_event' --load 9.8)"
+echo "$OUT" | grep -q '^REPEATED=events::tests::waits_for_event 在 2 路里' && echo "$OUT" | grep -qx 'LOADAVG=9.8' \
+    && ok "K37c the same test called flaky in a second story → REPEATED" || { bad "K37c"; echo "$OUT"; }
+$SH board | grep -q '反复被判为负载抖动的用例' && [ "$($SH tick | jget 'd["flaky_repeat"][0]["lanes"]')" = "['9-76-fl-a', '9-77-other']" ] \
+    && ok "K37d board and tick list it" || { bad "K37d"; $SH board | tail -5; }
+$SH flaky --known 'events::tests::waits_for_event' --note 'waits on a 2s timer' >/dev/null
+! $SH board | grep -q '反复被判为负载抖动' && $SH flaky --list | grep -q '已知抖动：events::tests::waits_for_event' \
+    && ok "K37e recorded as a known flake, the board stops asking" || bad "K37e"
+OUT="$($SH flaky 9-76-fl-a 2>&1)"; RC=$?
+[ $RC -eq 1 ] && echo "$OUT" | grep -q '说不出是哪个用例失败的' && ok "K37f no test name, no flake" || { bad "K37f rc=$RC"; echo "$OUT"; }
+python3 .claude/harness/scripts/harness-prompt-suffix.py build 2>/dev/null | grep -q 'superh.py flaky <story key>' \
+    && python3 .claude/harness/scripts/harness-prompt-suffix.py 4 2>/dev/null | grep -q 'superh.py flaky' \
+    && ok "K37g the sub-agent suffix carries the rule" || bad "K37g"
+
+echo "== K38: --epic limits the run (issue #38)"
+add_stories 9-78-sc-a
+git add -A >/dev/null; git commit -qm "fixture: scope story"
+OUT="$($SH start-run --epic 1 '~' 2)"
+echo "$OUT" | grep -qx 'SCOPE_EPICS=1-2' && ok "K38a start-run --epic 1 ~ 2 pins the scope" || { bad "K38a"; echo "$OUT"; }
+T="$($SH tick)"
+[ "$(echo "$T" | jget 'd["launch"]')" = "['1-4-delta']" ] && [ "$(echo "$T" | jget 'd["scope"]["text"]')" = "1-2" ] \
+    && ok "K38b only stories of epics 1-2 are launched (1-4-delta yes, 9-78-sc-a no)" || { bad "K38b"; echo "$T" | head -30; }
+$SH plan > "$TMP/plan.out"; $SH board > "$TMP/board.out"
+grep -q '范围外 9-78-sc-a' "$TMP/plan.out" && grep -q '本次范围 epic 1-2：完成 .*范围外还有 [0-9]* 条没做' "$TMP/board.out" \
+    && ok "K38d plan and board show the scope" || { bad "K38d"; tail -4 "$TMP/board.out"; }
+OUT="$($SH start-run --epic 3)"
+T="$($SH tick)"
+NA="$(echo "$T" | jget 'd["next_action"]')"
+echo "$OUT" | grep -qx 'WARN=sprint-status.yaml 里没有 epic 3 的 story' && [ "$NA" = "finished" ] && [ "$(echo "$T" | jget 'd["pending_count"]')" = "0" ] \
+    && ok "K38c nothing left in scope (stuck lanes elsewhere don't count) → next_action=finished" || { bad "K38c next_action=$NA"; echo "$OUT"; }
+$SH start-run --epic 9 >/dev/null
+[ "$($SH tick | jget '"9-78-sc-a" in d["launch"]')" = "True" ] && ok "K38e --epic 9 launches it" || bad "K38e"
+OUT="$($SH start-run --epic x 2>&1)"; RC=$?
+[ $RC -eq 1 ] && echo "$OUT" | grep -q -- '--epic 写法不对' && ok "K38f a bad --epic halts" || { bad "K38f rc=$RC"; echo "$OUT"; }
+$SH start-run --all-epics | grep -qx 'SCOPE_EPICS=all' && [ "$($SH tick | jget 'd["scope"]')" = "None" ] \
+    && ok "K38g --all-epics clears it" || bad "K38g"
 
 echo
 echo "superh_test: PASS=$PASS FAIL=$FAIL"

@@ -17,13 +17,18 @@
 2. 手册里 lane 模式要你代入的两个值：B1 首次 intent 里的 `<lane 分支>` 是 `{{BRANCH}}`，`<sprint 分支>` 是 `{{SPRINT_BRANCH}}`。
 3. 每次派子 agent（B1、B2.3、B3），prompt 末尾接的是 `python3 .claude/harness/scripts/harness-prompt-suffix.py <stage> --file` 的输出原文（两行：一句「先 Read 这个文件」和 `[harness-suffix ...]` 标记）。先跑这条命令，再把它的输出原样贴进 prompt，不要写占位符，也不要凭记忆改写。调度者会检查你派出的 prompt 里有没有这个标记。
 4. bmad-build-auto 停下、build-verify 报 halt 时，先按手册 §3.3 判断能不能自己接着走：决策模式是 `proceed` 时，intent gap 这类有推荐读法的问题按推荐项代答，用 `{{SUPERH}} reopen {{KEY}} ...` 写回 spec 后续跑；验证命令超时可以重跑一次。§3.3 不适用的才回报 `blocked`。
-5. 最后必须调用一次回报命令，然后结束。
+5. 全量测试失败、单独重跑通过、想按负载抖动处理时，先执行 `{{SUPERH}} flaky {{KEY}} --test '<用例名>' --excerpt-file <失败输出>`，说不出用例名的不能按抖动处理（子 agent 的 prompt 后缀里有同样的规则）。
+6. 最后必须调用一次回报命令，然后结束。
 
 ## 调度者转交的答复
 
 这一路之前在 bmad-build-auto 建 spec 之前停过，下面是已经确定的答复。不是「（没有）」时，B1 首次 intent 的末尾原样加上这一段：
 
 {{CLARIFICATIONS}}
+
+## 本次运行的额外约定
+
+{{RUNTIME_NOTES}}
 
 ## 子 agent 和命令都要同步等待（硬约束）
 

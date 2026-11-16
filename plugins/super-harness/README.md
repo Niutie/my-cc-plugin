@@ -66,14 +66,14 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-  state "blocked · failed · quota · crashed · disk_full" as trouble
+  state "blocked · failed · quota · crashed · disk_full · reclaimed" as trouble
   [*] --> preparing
   preparing --> prepared: 完成
   preparing --> held: prepare 失败或被打断超过 2 次
   prepared --> working: launch
   working --> ready: report ready
   working --> trouble: worker 出问题
-  trouble --> prepared: retry（crashed 自动一次，disk_full 余量回来后自动最多两次）
+  trouble --> prepared: retry（crashed 自动一次；disk_full、reclaimed 余量回来后自动最多两次）
   ready --> integrating: integrate
   integrating --> conflict: 代码冲突
   conflict --> integrating: 子 agent 或你解决后
@@ -235,6 +235,7 @@ parked_statuses: [mainline-pending, spec-pending]
 | `/super-harness:run --dry-run` | 预览：哪些 story 现在就能并行、其余在等什么 |
 | `/super-harness:run` | 开跑，并发数取 `parallel.yaml` 的 `max_slots`（默认 2） |
 | `/super-harness:run --slots 3` | 本次改用 3 路 |
+| `/super-harness:run --epic 1-3` | 只跑 epic 1 到 3（也可以写 `3`、`1,2,5`）。范围记在 `.git/super-harness/run.json`，换会话也不丢；范围内做完就收尾，看板按范围显示进度 |
 | `/super-harness:board` | 看状态：先列需要你处理的 lane |
 
 调度者在没事可做时会结束当前回复，某一路 worker 跑完时自动醒来继续。prepare 和合流也在后台执行，`prepare_command`、`verify_command` 跑多久都不会被 Bash 工具的超时打断。跑的过程中不要关掉这个 Claude Code 会话，否则在跑的 worker 会一起结束（下次运行时会自动续作一次）。
@@ -262,6 +263,8 @@ python3 .claude/harness/scripts/superh.py abandon <KEY> --yes  # 放弃这一路
 - 一路停住不拖整个 epic：设 `blocked_policy: continue` 后，停住的那一路不再挡串行顺序、epic 屏障和 retro 屏障，不依赖它的 story 照常派发。
 - 0.5.0 起收件箱还会收两类条目：worker 写在 spec `### 待用户确认` 段里的取舍（以前只有停下来的 intent gap 才进收件箱），以及 worker 派子 agent 时漏了代答政策后缀的记录。这两类推翻时没有回退点，按新决定另开 chore 或 story。
 - 共享构建缓存这类会越积越大的东西，用 `lane_cleanup_command`（每一路删 worktree 前）和 `post_epic_command`（epic retro 之后、没有 lane 在跑时）清理，默认留空。
+- 0.5.5 起，全量测试失败、单独重跑通过、按负载抖动处理的用例要用 `superh.py flaky` 记下用例名、输出摘录和 load average，合流时写进 spec。同一个用例在两路以上被判为抖动时，看板会列出来，由你决定修用例还是 `superh.py flaky --known "<用例>"` 登记为已知抖动。
+- 0.5.5 起调度器也看内存：可用内存低于 `mem_min_available_gb` 就不派发新 lane。worker 在内存吃紧时被宿主回收的，记成 `reclaimed`，内存回来后一次重排一路。编译吃内存的项目可以设 `build_slots`，lane 照常并行写 spec、做 review，只有编译限路数。合流再次冲突时，脚本判断要不要再派冲突子 agent，输出里写明第几次、和哪一路冲突。
 - 0.5.4 起调度器看磁盘余量：任何一个检查的分区低于 `disk_min_free_gb`（默认 10G，小分区按容量的 10% 算）就不再派发新 lane、合流也先不做，看板写明哪个分区剩多少。配了 `disk_cleanup_command` 的，等没有 lane 在跑时执行一次。worker 或合流验证因为磁盘写满失败的，记成 `disk_full`，不和受阻、失败、进程丢失混在一起，余量回来后自动重试。spec 被写满的磁盘截断时，下次 retry 或 launch 前会从备份恢复。
 
 ## 并行配置
@@ -286,6 +289,10 @@ python3 .claude/harness/scripts/superh.py abandon <KEY> --yes  # 放弃这一路
 | `worker_permission_mode` | bypassPermissions | worker 的权限模式 |
 | `disk_min_free_gb` / `disk_check_paths` | auto / 空 | 余量低于阈值时停派发、暂缓合流。auto = 10G，但不超过分区容量的 10%；写数字按数字算；0 = 不检查。路径留空时查 `worktree_root` 和主 worktree 所在的分区，构建缓存放在别处的要加上。一路产物几十 G 的项目按「一路大小 × 并行路数」调高 |
 | `disk_cleanup_command` | 空 | 余量不足、没有 lane 在跑时执行一次的清理命令；执行后仍不够就停下等你 |
+| `mem_min_available_gb` | auto | 可用内存低于它就不派发新 lane。auto = 总内存的 10%，最多 4G；0 = 不检查 |
+| `sequences` / `sequence_patterns` / `sequence_renumber_command` | 空 | 几路共用的递增编号（数据库迁移等）。合流时撞号就把本路新建的文件顺延，见「合流时会自动处理的冲突」 |
+| `submodules` / `submodule_manifests` / `submodule_manifest_command` / `submodule_check_command` | 空 | git 子模块的主线分支、记录子模块提交号的清单文件、改清单的命令和校验命令，见「合流时会自动处理的冲突」 |
+| `build_slots` / `build_slot_wait_min` | 0 / 60 | 整台机器同一时间最多几路在编译（0 = 不限）。设了之后编译、测试命令经过 `superh.py build-slot -- <命令>`，等令牌超过 `build_slot_wait_min` 分钟就不运行、退出码 75 |
 
 ### 合流验证门
 
@@ -309,6 +316,11 @@ python3 .claude/harness/scripts/superh.py abandon <KEY> --yes  # 放弃这一路
 | `deferred-work.md` | 按 FU 合并：两边新增的条目都保留，每条 FU 的状态和历史行留在原来的 FU 下面。rebase 后再逐条比对，对不上就挂起这一路（`HOLD_KIND=ledger`） |
 | `epic-<N>-context.md` | 缓存文件，取 sprint 分支版本 |
 
+两类项目自己的东西，在 `parallel.yaml` 里声明之后也由脚本处理：
+
+- 递增编号（`sequences`，0.5.5）。数据库迁移这类按编号命名的文件，几路并行时会取到同一个号。合流 rebase 之前，本路新建的编号和先合入的撞了，就按合流顺序顺延到 sprint 分支最大编号之后，本路改过的文件里对旧文件名的引用一起换掉，再执行 `sequence_renumber_command`（改边界清单之类）。结果作为 lane 上的一个提交。
+- 子模块（`submodules`，0.5.5）。每一路都在子模块里提交时，父仓库的子模块指针和兼容清单每次都冲突。脚本在子模块里把两边合并、指针和清单改成合并结果，lane 在子模块里的分支快进过去；ff 进 sprint 分支后子模块主线快进、主 worktree 执行 `git submodule update`。子模块里真有代码冲突时才交给子 agent。cleanup 时顺手删掉这一路留在子模块里、已并入主线的分支，之前留下的用 `superh.py submodule-branches --prune` 清。
+
 其他文件的冲突交给一个专门的子 agent 解决。它解决不了，这一路就停在冲突状态等你处理。
 
 ## 部署模型
@@ -327,6 +339,7 @@ bash plugins/super-harness/scripts/run_all_tests.sh
 
 | 版本 | 日期 | 要点 |
 |---|---|---|
+| 0.5.5 | 2026-11-16 | #33：`story_dependencies` 里折成多行的流式列表不再丢项，认不出的行直接报错；BMad retro 脚本折的行由 `retro-item-done`、`flatten-deps` 合回一行。合流再次冲突时按 sprint 分支有没有合入改过冲突文件的提交，决定能不能再派子 agent（最多 3 次），输出和看板写明第几次、和哪一路。#34：派发前看可用内存（`mem_min_available_gb`）；内存吃紧时被回收的 worker 记成 `reclaimed`，一次重排一路；编译令牌 `build_slots` 和 `superh.py build-slot`；B1 bad_spec 回环的补丁用 `superh.py keep-patch` 存到 `.git/super-harness/lanes/`。#35：几路共用的递增编号合流时自动顺延（`sequences`）。#36：子模块指针冲突自动合并，ff 之后 `git submodule update`，cleanup 清子模块里的 lane 分支；手工 rebase 过的 lane 按新起点做 ledger 检查。#37：按负载抖动处理的测试用 `superh.py flaky` 留下依据，两路以上看板提示。#38：`/super-harness:run --epic 1-3` 限定范围。详见 changelog。 |
 | 0.5.4 | 2026-11-14 | #31：派发和合流前看磁盘余量（`disk_min_free_gb`、`disk_check_paths`、`disk_cleanup_command`）；磁盘写满单独记成 `disk_full`，余量回来后自动重试，合流验证里的 ENOSPC 不再记成 `hold_kind=verify`；launch / retry 给 spec 留备份，截断的 spec 自动恢复；superh 写文件全部先写临时文件再 rename。retro-fulfill 认 chore spec 的 `cross_story_artifacts:`。#32：init 认 BMad 6.12 的运行目录布局（`prds/prd-<项目>-<日期>/prd.md`、`architecture/<运行目录>/ARCHITECTURE-SPINE.md`、`briefs/<运行目录>/brief.md`），helper JSON 给出实际命中的路径。详见 changelog。 |
 | 0.5.3 | 2026-11-13 | #30：合流 rebase 时 `deferred-work.md` 改为按 FU 合并，lane 给最后一条 FU 加的历史行不会再挂到 sprint 分支新追加的 FU 下面；rebase 后逐条比对 FU，对不上就挂起这一路并列出 FU id。详见 changelog。 |
 | 0.5.2 | 2026-11-10 | #28：codex 修复 agent 立 FU 时写 `covers: frontmatter deferred #N`，build-sync 导入 spec 第 N 条延后项时直接标 superseded，同一问题不再记两条 pending。#29：follow-up review 判 bad_spec 时不回退已提交的代码、不改 `baseline_revision`，回环次数照常累加。详见 changelog。 |

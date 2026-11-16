@@ -6,9 +6,15 @@ super-harness 正在把 story `{{KEY}}` 的分支 rebase 到 sprint 分支最新
 |---|---|
 | lane worktree（rebase 进行中） | `{{WORKTREE}}` |
 | 冲突文件 | {{CONFLICT_FILES}} |
+| 这一路第几次合流冲突 | {{CONFLICT_ATTEMPT}} |
+| 和哪几路冲突（上次冲突之后新合入、改过这些文件的） | {{CONFLICT_WITH}} |
 | 本 story spec | `{{SPEC}}`（可能为空，用 `ls _bmad-output/implementation-artifacts/spec-*` 找） |
 
 你的 Bash 工作目录不是 lane worktree。每条命令都写成 `cd {{WORKTREE}} && ...`，或者用 `git -C {{WORKTREE}}`。不要改主 worktree 里的任何文件。
+
+`parallel.yaml` 配了 `submodules` 的子模块，指针和兼容清单的冲突脚本已经处理过（在子模块里合并两边、改指针、改清单）。冲突文件里还有子模块路径，说明子模块里两边改了同一处代码：进子模块解决，在子模块里提交合并结果，再回父仓库 `git add <子模块路径>` 和兼容清单。不要动子模块的主线分支，合流成功后脚本会快进它。
+
+不是第 1 次时，之前的冲突已经解过一次，留在了本 story 的提交里。这次 rebase 只是又撞上了后来合入的那几路，只处理和它们的冲突。之前解好的部分不要重新取舍，除非新合入的改动让它不成立。
 
 ## 步骤
 
@@ -30,7 +36,7 @@ super-harness 正在把 story `{{KEY}}` 的分支 rebase 到 sprint 分支最新
 
 ## 禁止
 
-- `git rebase --abort`、`git rebase --skip`、`git reset`、`git checkout <分支>`、删除或移动 tag。
+- `git rebase --abort`、`git rebase --skip`、`git reset`、`git checkout <分支>`、删除或移动 tag。不要把 lane 重新 rebase 到别的提交上，只在现在这次 rebase 里解冲突、`rebase --continue`。
 - 为了让冲突消失而直接整份取某一边（`--ours` / `--theirs`），除非你确认另一边的改动已经被这一边完整包含。
 - 改动与冲突无关的文件。
 

@@ -71,6 +71,8 @@
           status），再把 `retro_action_items.epic-<EPIC>-retro.<CODE>` 翻成 done。
           输出 `NATIVE=done|already-done|missing|failed`、`NATIVE_VIA=upstream|fallback`、
           `HARNESS=<旧值>->done`。上游脚本返回失败时 harness 账不动，退出码 1。
+          上游脚本按 80 列写回文件，会把顶层 story_dependencies 里长的流式列表折成两行
+          （issue #33）；走完上游之后把它们合回一行，输出 `DEPS_UNFOLDED=<key,...>`。
           兑现循环、手工兑现、harness 类行动项（提 issue、升级 plugin）都用它。
 
     python3 .claude/harness/scripts/sprint-status.py action-sync [--fix]
@@ -87,6 +89,8 @@
           BMad 6.12.4 的 sprint_plan.py / retrospective 脚本只认单行写法（issue #14）。
           stdout 打印改写条数。`--check` 只报告：0 = 无需改写，3 = 需要改写。
           块里有 status / depends_on 以外的字段时什么都不写，stderr 打 PROBLEM= 行，退出码 4。
+          顶层 story_dependencies 里折成多行的流式列表（BMad retro 脚本按 80 列折的，issue #33）
+          也合回一行，计入改写条数，stderr 打 DEPS_UNFOLDED=<key>。
 
     python3 .claude/harness/scripts/sprint-status.py migrate-retro-items [--check]
         → 把 retro_action_items 里 ≤ 0.1.39 的标量写法（`A1: pending` + 过缩进子键，
@@ -126,6 +130,7 @@ try:
 except ImportError:  # pragma: no cover — older deployed harness_config
     def get_parked_statuses():
         return ()
+import harness_spec  # noqa: E402
 from harness_spec import (  # noqa: E402
     ACTIVE_STORY_STATUSES,
     DROPPED_STORY_STATUSES,
@@ -344,6 +349,21 @@ def _upstream_set_action_status(epic: str, ids: list[str]):
     return (ok, (r.stdout + r.stderr).strip()[-600:])
 
 
+def _unfold_after_upstream() -> None:
+    """BMad's retrospective sprint_status.py writes the file back through ruamel
+    at its default width of 80, which folds a long `story_dependencies` flow list
+    onto two lines (issue #33). Join them again so every reader (and a project's
+    one-line-per-entry check) sees what was there before."""
+    try:
+        text = SPRINT_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return
+    new_text, joined = harness_spec.unfold_story_dependencies(text)
+    if joined:
+        _atomic_write(SPRINT_FILE, new_text)
+        print(f"DEPS_UNFOLDED={','.join(joined)}")
+
+
 def _native_status(item_id: str) -> str | None:
     lines = SPRINT_FILE.read_text(encoding="utf-8").splitlines(keepends=True)
     idx = _find_action_item_status_line(lines, item_id)
@@ -357,6 +377,7 @@ def _flip_native(epic: str, ids: list[str]) -> tuple[bool, str, str]:
     """(ok, via, detail) — upstream when available, else one-line fallback."""
     up = _upstream_set_action_status(epic, ids)
     if up is not None:
+        _unfold_after_upstream()
         return (up[0], "upstream", up[1])
     for i in ids:
         cmd_action_status(i, "done")
@@ -452,7 +473,16 @@ def _unmet_deps() -> dict[str, list[str]]:
     top-level story_dependencies, then a block entry's depends_on. `ext-*` tokens
     (outside conditions) are always unmet; so is a token that names no story.
     A story with no declared dependencies is never listed here: run-inline goes
-    in file order anyway."""
+    in file order anyway.
+
+    A story_dependencies block the parser can't read stops here (exit 1, reason on
+    stderr) instead of reading as "no dependencies" (issue #33)."""
+    if SPRINT_FILE.exists():
+        try:
+            harness_spec.parse_story_dependencies(SPRINT_FILE.read_text(encoding="utf-8"))
+        except harness_spec.DependencyParseError as e:
+            sys.exit(f"REASON=sprint-status.yaml 的 story_dependencies 读不懂：{e}\n"
+                     "HINT=改成一行一条后重跑；BMad retro 脚本折了行的，sprint-status.py flatten-deps 会把它合回一行")
     try:
         import importlib.util
         spec = importlib.util.spec_from_file_location(
@@ -758,8 +788,14 @@ def cmd_flatten_deps(check_only: bool) -> int:
     if not SPRINT_FILE.exists():
         sys.exit(f"missing {SPRINT_FILE}")
     text = SPRINT_FILE.read_text(encoding="utf-8")
+    # story_dependencies flow lists folded by BMad's retro script (issue #33) count as
+    # work too; joined first, flatten_dev_status_text reads the block back
+    text, joined = harness_spec.unfold_story_dependencies(text)
     new_text, n, problems = flatten_dev_status_text(text)
+    n += len(joined)
     print(n)
+    for k in joined:
+        print(f"DEPS_UNFOLDED={k}", file=sys.stderr)
     if problems:
         for pr in problems:
             print(f"PROBLEM={pr}", file=sys.stderr)

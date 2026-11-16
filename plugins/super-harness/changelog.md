@@ -4,6 +4,102 @@
 
 ---
 
+## v0.5.5 — 2026-11-16 — story_dependencies 折行和再次合流冲突（#33）、内存吃紧时的派发和回收（#34）、递增编号撞号（#35）、子模块合流（#36）、负载抖动记录（#37）、run --epic（#38）
+
+**story_dependencies 折成两行就丢前置（#33）**
+
+一条 story 依赖 13 个前置，原来写在一行流式列表里。BMad 6.12.4 的 `bmad-retrospective/scripts/sprint_status.py` 用 ruamel 往返写文件、没设 `width`，超过 80 列的流式列表写回时折成两行。`retro-item-done` 经上游 `update --set-action-status` 调它，每翻一次 retro 行动项都会折一次。`harness_spec.parse_story_dependencies` 只认单行流式列表和 `- ` 续行，第二行被跳过，13 项只读出 10 项，也不报错。superh 排调度、`sprint-status.py next` 查依赖都用它，那条 story 会在三个前置没做完时被当成就绪。
+
+- `parse_story_dependencies` 认跨行的流式列表：`[` 没闭合时把后面缩进更深的行拼进来，每行的注释照常去掉。`key:` 下一行才开始 `[...]` 的写法也认。用 ruamel 0.18 实际折出来的文件核对过，13 项都在。
+- 认不出的行不再跳过，抛 `DependencyParseError`，报出行号和原文。没闭合的列表、缩进比条目浅的行、条目下面既不是 `- ` 也不是流式续行的行，都算认不出。没改用 YAML 库：`1.10` 这样的短号会被读成浮点数 1.1。
+- superh 的 tick、plan、board 读到这种错误时 halt，`REASON=` 写明哪一行，`HINT=` 给出改法。`sprint-status.py` 的 `_unmet_deps` 原来吞掉所有异常、当成「没有依赖」，现在先单独解析一次，读不懂就退出码 1、stderr 写原因，run-inline 按 halt 处理。
+- `development_status` 块写法里 `depends_on: [a, b,` 折行的，superh 也拼起来读，没闭合时 halt。
+- 新函数 `harness_spec.unfold_story_dependencies` 把折行的列表合回一行，其余内容逐字节不变。`retro-item-done`（以及 `action-sync --fix`）走上游脚本之后调用它，合过的输出 `DEPS_UNFOLDED=<key>`。`flatten-deps` 也做这件事，计入改写条数，stderr 打 `DEPS_UNFOLDED=`，所以 run.md §0 第 2.6 步的启动检查会顺手合回已经折了的文件。ruamel 宽度的问题本身在 BMad 那边，没有改上游脚本。
+
+**第二次合流冲突一律交给人（#33）**
+
+run.md §3 原来规定：子 agent 解完冲突后重跑 integrate，再冲突就不派第二个子 agent。Epic 11 里 11.5、11.3 两路的第二次冲突，起因都是第一次解完之后、重跑 integrate 之前 sprint 分支又合入了别的一路，冲突落在同两个文件上。调度者两次都要自己翻 git log 判断，再破例派子 agent。
+
+- lane 新增 `conflicts` 记录：每次冲突时 rebase 的目标（sprint 分支 head）、冲突文件、和哪几路冲突、是否允许再派子 agent。合入之后保留，作为记录。
+- integrate 冲突时多输出几行：`CONFLICT_ATTEMPT=<n>`；`CONFLICT_WITH=<KEY>`，即上次冲突（第一次时是 lane 起点）以来合入 sprint 分支、改过冲突文件的那几路，按 lane 记录的 `onto..merged_head` 认；`CONFLICT_COMMIT=<短 hash> <标题>`，即这段区间里改过冲突文件的提交，最多 8 条；`MERGE_FIX=allowed|person` 和 `MERGE_FIX_REASON=`。
+- 判定：同一次 rebase 还没解完（sprint 分支没动）是 `person`；第一次冲突是 `allowed`；再次冲突时，上次冲突以来新合入的提交改过这次的冲突文件、并且总次数不超过 3 次，是 `allowed`，否则 `person`。
+- run.md §3 改成按 `MERGE_FIX=` 分支，不再写死「第二次交给人」。merge-fix.md 多了 `{{CONFLICT_ATTEMPT}}`、`{{CONFLICT_WITH}}` 两个占位符，不是第一次时提醒子 agent 只处理和新合入那几路的冲突，之前解好的部分不要重新取舍。
+- 看板的冲突一行写成「合流冲突（第 2 次，和 11-2 冲突）」，交给人的再加「需要人处理」。
+
+**内存吃紧时 worker 被宿主回收（#34）**
+
+整机 19G 内存，3 路并行，每一路的验证都在容器里编 Rust。Epic 12 期间 worker 三次被杀：调度者的 Claude Code 会话在内存吃紧时回收了后台 shell，下面的 worker 跟着没了。这种退出记成 `crashed`，按 run.md 第一次会自动 retry，按原来的并发马上重派。
+
+- `parallel.yaml` 新增 `mem_min_available_gb`，读 `/proc/meminfo` 的 MemAvailable，默认 `auto`：总内存的 10%，最多 4G；0 = 不检查；读不到 `/proc/meminfo`（不是 Linux）也不检查。低于阈值时 tick 不给出 launch 和 queued，在跑的 lane 不动；launch 自己也检查，输出 `STATUS=mem-low`、退出码 5，lane 不改。看板顶上写明可用内存和阈值。新命令 `superh.py mem` 打印当前余量。
+- launch 运行 worker 时起一个采样线程，每 10 秒把 MemAvailable 写进 `lanes/<KEY>.mem.json`（留最近两分钟和最低值）。launch 自己被杀时文件还在。worker 退出时记下退出信号和当时的可用内存。
+- 新的 lane 阶段 `reclaimed`（看板上是「内存回收」），不再并进 `crashed`：worker 没有回报就没了，并且 `mem.json` 里最后两分钟有低于阈值的采样（没有采样记录的看现在）。launch 还活着、拿得到退出信号时，还要是 SIGKILL；被 SIGTERM 等结束的不算。判定排在 `disk_full` 之后。
+- 内存回到阈值以上后，tick 的 `mem_retry` 给出一路，`next_action=mem-retry`，调度者执行 `superh.py retry <KEY>`。重排之后的 10 分钟是观察期（`mem_retry_warmup`），期间不重排下一路。还有被回收的 lane 没用完自动重试次数时，新 story 先不派发。每路最多自动 2 次，之后留在看板上等人。
+- 要等内存或观察期、又没别的事可做时，tick 给出 `next_action=mem-wait`。调度者在后台执行新命令 `superh.py mem-wait`，它在可以重排时退出，把调度者唤醒；最多等 30 分钟，超时也退出（`STATUS=timeout`）。同时只跑一个，第二个输出 `STATUS=busy`。
+
+**编译令牌（#34）**
+
+#22 的独占资源从 prepare 一直占到合入，拿它限编译等于把整个 lane 串行。项目自己加了 flock 包装脚本，但 worker 临时拼的 cargo 命令管不到，等锁的 lane 在看板上还显示在跑。
+
+- `parallel.yaml` 新增 `build_slots`（整台机器同一时间最多几路在编译，默认 0 = 不限）和 `build_slot_wait_min`（默认 60）。
+- 新命令 `superh.py build-slot -- <命令>`：拿到一个令牌（`.git/super-harness/build-slots/` 下的 flock）才运行命令，退出码是命令自己的，被信号结束的是 128+N；SIGTERM、SIGINT、SIGHUP 转给命令。只有一个带空格的参数时按 shell 命令运行。等令牌超过 `build_slot_wait_min` 分钟就不运行、退出码 75；0 = 一直等。`build_slots` 为 0 时直接运行命令，所以项目可以不论配没配都这样写。已经拿着令牌的进程里再调用（环境变量 `SUPERH_BUILD_SLOT`）直接放行，不会自己等自己。lane 从 `SUPERH_KEY` 或当前目录所在的 worktree 认；当前目录不在仓库里时按 `SUPERH_WORKTREE` / `SUPERH_MAIN_ROOT` 找，都找不到就直接运行命令，不让编译因此失败。
+- 配了 `build_slots` 时：launch 把 `SUPERH_BUILD_SLOTS` 传给 worker；worker prompt 新的「本次运行的额外约定」一节要求编译、测试命令经过 build-slot；`harness-prompt-suffix.py` 在 build、implement 等后缀里加同样一段，项目验证命令也带上前缀，所以 bmad-build-auto 派的子 agent 也拿得到。integrate 跑 `verify_command` 时自己拿令牌，等待时输出 `BUILD_SLOT=waiting`，不计入 `verify_timeout_sec`。
+- 看板在「进行中」里给等令牌的 lane 标「等编译令牌 N 分钟」，占着的标「正在编译」，顶上一行写令牌占用情况。tick 的 `build_slots` 字段列出谁在编译、谁在等。
+
+**bad_spec 回环的 KEEP 补丁落在 /tmp（#34）**
+
+12.9 在 B1 的 review 里判出 bad_spec，worker 回退代码前把第一次实现存成 `/tmp/spec-12-9-keep/attempt-1.patch`。那台机器的 `/tmp` 是内存盘，回退之后这个补丁是第一次实现的唯一副本。pipeline.md 只给 B3 的回环写了做法（#29），B1 的没有规定补丁放哪。
+
+- 新命令 `superh.py keep-patch <KEY> [--base <rev>]`，在工作树里运行：把 `harness/<KEY>/start`（或 `--base`）以来除 spec 以外的全部改动，包括未跟踪的文件，存成 `.git/super-harness/lanes/<KEY>.keep-<n>.patch`，输出 `KEEP_PATCH=`。用临时 index 生成，不动真正的暂存区。inline 模式也能用。
+- pipeline.md B1 的 dispatch prompt 接上新的一段「B1 的 bad_spec 回环」：回退代码之前先跑 keep-patch，Change Log 的 KEEP 写这个路径，不要另存、不要放 `/tmp`。
+- retry 时最新的补丁还能干净地 apply（说明工作树里没有这些改动），输出 `KEEP_PATCH=`，下一个 worker 的 prompt 会让它在续跑 B1 时把补丁交给 bmad-build-auto 参考。cleanup 时删掉这一路的补丁。
+
+**几路共用的递增编号（#35）**
+
+数据库迁移目录 `migrations/NNNNNN_*`，4 路并行都建了 `000005_*`。文件名不同，git 不算冲突，合流时由冲突处理子 agent 依次改号，还要同步改引用这些编号的边界清单和测试，每次由调度者在 merge-fix prompt 后面追加说明。
+
+- `parallel.yaml` 新增 `sequences`（名字 → glob）、`sequence_patterns`（名字 → 正则，第 1 组是编号，默认 `^(\d+)`）和 `sequence_renumber_command`。
+- integrate 在 rebase 之前比较：本路新增的编号和 sprint 分支自 lane 起点以来新增的编号有重叠，或者排在它们前面，就把本路新增的编号按原顺序改成 sprint 分支最大编号 + 1、+ 2……，位数不变，同一编号的几个文件一起 `git mv`。本路改过的文件里对旧文件名（去掉扩展名的部分）的引用换成新的。接着执行 `sequence_renumber_command`（环境变量 `SUPERH_SEQUENCE`、`SUPERH_RENUMBER`、`SUPERH_RENUMBER_FILES`），改别的引用。结果作为 lane 上的一个提交 `chore(<KEY>): renumber ...`，然后照常 rebase、build-verify、`verify_command`。输出 `RENUMBERED=`、`RENUMBER_REF=`、`RENUMBER_COMMIT=`。
+- 钩子失败、`git mv` 失败或目标文件已经存在时，lane 退回顺延之前，记为 held（`hold_kind=sequence`），sprint 分支不动。人手工改号并 commit 后重跑 integrate；重跑时编号已经排在后面，不会再顺延一次。
+- worker prompt 的「本次运行的额外约定」写出每个序列在 sprint 分支上的当前最大编号，提醒引用时写完整文件名。
+- 只在合流时顺延，没有做派发时预留号段：开 lane 时不知道这条 story 会不会建迁移、建几个。
+
+**子模块项目的合流（#36）**
+
+项目用 git submodule 引入上游仓库，lane 的改动也提交到子模块里。父仓库的子模块指针和一份记录子模块提交号的兼容清单每次合流都冲突，一条 story 合过三次；integrate ff 之后主 worktree 的子模块检出不会跟着动；cleanup 只删父仓库的 lane 分支，子模块里留了 16 条。
+
+- `parallel.yaml` 新增 `submodules`（子模块路径 → 子模块主线分支）、`submodule_manifests`（子模块路径 → 清单文件）、`submodule_manifest_command`、`submodule_check_command`。
+- rebase 停在 `submodules` 里列出的子模块的指针冲突上时，脚本自己处理：一边包含另一边就取较新的；否则在子模块仓库里用 `git merge-tree --write-tree` 加 `commit-tree` 合并两边（sprint 那边是第一个父提交），不检出、不动工作区。父仓库指针改成合并结果，清单文件里的旧提交号（全长或缩写）换成合并结果后三方合并，配了 `submodule_manifest_command` 时改为执行它。lane 在子模块里的分支只快进到合并结果，lane 里的子模块检出跟着切过去。输出 `SUBMODULE_MERGED=`。lane 的子模块仓库和主 worktree 的不是同一个时，缺的提交先从另一边 fetch 到临时 ref。
+- 子模块里两边改了同一处代码时不自动合，输出 `SUBMODULE_CONFLICT=`，冲突照常交给合流冲突子 agent。merge-fix.md 加了一段子模块的做法。
+- rebase 结束后，这次合并过子模块的，执行 `submodule_check_command`，失败记为 held（`hold_kind=submodule`）。
+- ff 进 sprint 分支之后：子模块主线只快进到新的指针（不 force、不推远端），输出 `SUBMODULE_MAINLINE=`；主 worktree 里检出了的子模块，指针变了就 `git submodule update -- <路径>`，输出 `SUBMODULE_UPDATED=`。update 这一步不依赖 `submodules` 配置，否则主 worktree 会显示子模块有改动，下一次合流因为主 worktree 不干净而 halt。
+- cleanup 删 lane worktree 之后，把这一路留在子模块里的分支（和 lane 分支同名的、lane 检出过的）删掉，前提是已经并入子模块主线或 sprint 分支上的子模块指针，输出 `SUBMODULE_BRANCH_DELETED=`；没并入的不删，看板列出来。新命令 `superh.py submodule-branches [--prune]` 列出、删除之前留下的，还检出在某个 worktree 里的跳过（`IN_USE=`）。
+- 合流冲突子 agent 手工把 lane rebase 到更新的 sprint 提交上之后，integrate 还拿记下的旧 `onto` 做 ledger 检查，报了误报。现在收尾时发现 sprint 分支最新提交是 lane 的祖先、又比 `onto` 新，就改用它，输出 `NOTE=lane 被手工 rebase ...`，ledger 检查、start tag、hash 对应表都按新的起点算。merge-fix.md 也写明不要重新 rebase。
+- 第 3 条（worker 退出的退出码和信号）在 #34 里已经做了：launch 记下退出信号和当时的可用内存。
+
+**负载抖动要留下依据（#37）**
+
+worker 跑全量测试失败、单独重跑通过时按「负载抖动」处理，判断依据没留在任何产物里。一个 epic 8 条 story 里 4 条遇到，其中一条两次全量失败都没留用例名，事后分不清抖动和真失败。
+
+- 新命令 `superh.py flaky [<KEY>] --test <用例名> [--test ...] [--excerpt <几行> | --excerpt-file <文件>] [--load 9.8]`：记下用例名、失败输出最后 20 行以内、当时的 load average（1/5/15 分钟）和 CPU 数，存在 `.git/super-harness/flaky.json`。KEY 不写时从 `SUPERH_KEY` 或当前目录所在的 lane 认。没有 `--test` 时报错：说不出用例名的不能按抖动处理。
+- `harness-prompt-suffix.py` 的 build、implement、2 到 5、chore 后缀加了这条规则；worker.md 和 pipeline.md「测试由谁负责」一节也写上了。
+- integrate 在 ff 之前，把这一路的记录写成 spec 末尾的「负载抖动记录（super-harness）」表，作为 lane 上的一个提交，输出 `FLAKY_RECORDED=`。inline 模式由子 agent 自己在 spec 验证记录里写一行。
+- 同一个用例在两路以上被判为抖动时，`flaky` 输出 `REPEATED=`，tick 的 `flaky_repeat` 和看板列出它。`superh.py flaky --known <用例> --note <原因>` 登记为已知抖动后不再提示，`flaky --list` 列出全部记录。
+- 第 3 条建议（全量测试排队）用 #34 的 `build_slots`：把全量测试命令也经过 `superh.py build-slot`，几路就不会同时跑。parallel.yaml 模板里加了这句说明。
+
+**run --epic（#38）**
+
+`/super-harness:run --epic 1 ~ 3` 原来没有这个参数，范围只在调度者的上下文里，每轮 tick 手工跳过后面的 epic；范围内做完了 tick 还给 `launch`，看板的进度也按全部 story 算。
+
+- `start-run --epic <范围>` 认 `3`、`1-3`、`1~3`、`1..3`、`1,2,5`、`epic-2`，带空格分开写的也拼起来认。范围写进 `run.json`，输出 `SCOPE_EPICS=`；`--all-epics` 清掉，run.md 在用户没带 `--epic` 时传它。sprint-status.yaml 里没有某个 epic 的 story 时输出 `WARN=`。写法不对时 halt。
+- 范围外的 backlog story 在 plan 里显示为「范围外」，不进 `launch`；上次运行为范围外 story 准备好、还没启动的 lane 也不从 `queued` 派发。已经在跑的范围外 lane 照常跑完、合流。epic 屏障和 retro 屏障不变，`retro_due` 只列范围内的 epic。
+- tick 的 `pending_count` 只算范围内的 story（范围外停住的 lane 也不算），范围内做完时给出 `finished`，只剩被挡住的给出 `stalled`。新字段 `scope`：范围、范围内完成数和总数、范围外还没做的条数。看板多一行「本次范围 epic 1-3：完成 a/b；范围外还有 c 条没做」。
+
+**测试**
+
+- `superh_test.sh` 加 K35（K35a～K35g）：worker prompt 写出当前最大编号；先合入的一路不动，后一路 up、down 一起顺延、本路文件里的引用跟着改、钩子拿到对应关系、顺延是一个提交；钩子失败时 held 并退回原样，修好后重跑合入。加 K36（K36a～K36j）：ff 之后子模块主线快进、主 worktree 干净；指针冲突在子模块里合并、清单改成合并结果、lane 的子模块分支和检出跟过去、校验命令执行；cleanup 删子模块分支；`submodule-branches` 列出和清理、跳过还检出的；手工 rebase 到更新的 sprint 提交后 onto 和 start tag 跟着走；子模块里真有代码冲突时交给子 agent。加 K37（K37a～K37g）：flaky 记录和认 lane、合流写进 spec、第二路 `REPEATED=`、看板和 tick 列出、登记已知抖动、没有用例名报错、后缀带规则。加 K38（K38a～K38g）：`--epic 1 ~ 2` 写进范围、范围外不派发、plan 和看板显示范围、范围内做完给 `finished`、`--epic 9` 派发、写法不对 halt、`--all-epics` 清掉。
+- `superh_test.sh` 加 K33（K33a～K33j）：折行列表第二行的前置不丢、`flatten-deps` 报告并合回一行、认不出的行让 tick 和 `sprint-status.py next` 停下；第一次冲突 `allowed`、同一次 rebase 没解完 `person`、另一路改过同一文件后第二次冲突 `allowed` 并写出 `CONFLICT_WITH=`、看板写明第几次和哪一路。加 K34（K34a～K34x）：auto 阈值、内存低时不派发并给出 `mem-wait`、launch 拒绝、`reclaimed` 判定和一次一路重排、观察期、`mem-wait` 超时和返回、重试上限、SIGTERM 不算回收；`build_slots=0` 直接运行、`build_slots=1` 时第二个等待且 tick 和看板显示、嵌套放行、`verify_command` 也等令牌、worker prompt 和子 agent 后缀带上要求；keep-patch 的内容和不动 index、retry 和 worker prompt 指向补丁。整套测试用 `SUPERH_TEST_MEM_AVAIL_GB` 固定可用内存。
+- `parked_deps_test.sh` 加 Y 一节：各种依赖写法、合回一行、三种认不出的情况。`retro_item_sync_test.sh` 加 R9：假的上游脚本折了行，`retro-item-done` 之后合回一行。
+
 ## v0.5.4 — 2026-11-14 — 磁盘余量和磁盘写满（#31）、retro-fulfill 认 chore spec 的 cross_story_artifacts、init 认 BMad 6.12 运行目录（#32）
 
 **磁盘写满（#31）**

@@ -191,12 +191,16 @@ B2 fix 续作时 prompt 头部拼 `python3 .claude/harness/scripts/harness-state
 Agent({
   subagent_type: "general-purpose",
   description: "Build story <KEY>",
-  prompt: <Build intent> + "\n\n---\n\n" + <`harness-prompt-suffix.py build --file` 的 stdout>,
+  prompt: <Build intent> + "\n\n" + <下面「B1 的 bad_spec 回环」一段原文> + "\n\n---\n\n" + <`harness-prompt-suffix.py build --file` 的 stdout>,
   run_in_background: false
 })
 ```
 
 **同步等待**：显式传 `run_in_background: false`（见 §−1 (a)）。
+
+接在 intent 后面的这一段（issue #34）。bmad-build-auto 的 bad_spec 分支要先回退代码，再按 KEEP 重做，原文没说第一次实现存在哪。有 worker 存到了 `/tmp`，那台机器的 `/tmp` 是内存盘，重启就没了，而回退之后它是第一次实现的唯一副本：
+
+> **B1 的 bad_spec 回环**：review 判出 bad_spec、step-04 要回退代码时，回退之前先在工作树里跑 `python3 .claude/harness/scripts/superh.py keep-patch <KEY>`。它把 `harness/<KEY>/start` 以来除 spec 以外的全部改动（包括未跟踪的文件）存成 `.git/super-harness/lanes/<KEY>.keep-<n>.patch`，输出 `KEEP_PATCH=<路径>`。Spec Change Log 的 KEEP 一项写上这个路径。不要另存补丁，也不要放 `/tmp`。其余照 step-04 原文。
 
 `<Build intent>` 按 `harness-state.py $KEY` 的 `spec_status` 选：
 
@@ -470,6 +474,7 @@ B4 之后直接进阶段 ⑥ 的判断，流水线里没有单独的测试阶段
 
 - 单元测试和集成测试由 B1 的 bmad-build-auto 负责：spec 的 `## Verification` 段列出验证命令并实跑，step-03 的 Matrix Test Audit 要求 I/O 矩阵每一行都有跑通的测试，step-04 的 verification-gap 审查层专门找没有测试兜住的行为变更。
 - `/super-harness:run` 并行模式多一道合流验证：`parallel.yaml` 配了 `verify_command` 时，`superh.py integrate` 在 lane 被 rebase 到 sprint 分支最新提交之后、ff 合并之前跑它，失败就把这一路挂起，sprint 分支不动（`run` §3）。调度 agent 用后台模式执行 integrate，验证跑多久都不会被 Bash 工具的超时杀掉；超过 `verify_timeout_sec` 时脚本结束整个进程组，算作验证失败。inline 模式一次只跑一条 story，B1 就在同一棵树上验过，不需要这一步。
+- 全量测试失败、单独重跑通过、按负载抖动处理时，要留下依据（issue #37）：`python3 .claude/harness/scripts/superh.py flaky <KEY> --test <用例名> --excerpt-file <失败输出>`，命令会记下当时的 load average。说不出用例名的不能按抖动处理。规则在子 agent 的 prompt 后缀里（build、implement、2-5、chore 这几个阶段）。lane 模式下 integrate 在 ff 之前把记录写进 spec；inline 模式由子 agent 自己在 spec 验证记录里写一行。同一个用例在两路以上被判为抖动时，看板会列出来。
 - e2e 和验收测试不在 harness 范围内，交给下游测试团队。
 
 ### 阶段 ⑥（条件触发）：Epic Retrospective

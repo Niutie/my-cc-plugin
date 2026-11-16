@@ -264,6 +264,44 @@ SS "$P" flatten-deps >/dev/null 2>"$TMP/f6.err"; RC=$?
 [ "$RC" = 4 ] && grep -q '^PROBLEM=1-1-a' "$TMP/f6.err" && grep -q 'owner: alice' "$F" \
     && ok "F6 unknown nested field → refuse, file untouched" || bad "F6 rc=$RC"
 
+echo "== Y: parse_story_dependencies shapes (issue #33)"
+OUT="$(python3 - "$PLUGIN_DIR/scripts" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import harness_spec as h
+ok = lambda c, m: print(("ok " if c else "BAD ") + m)
+src = """story_dependencies:
+  9-1-a: [1.10, 2-3, 'ext-sign',
+        4.1]   # folded by ruamel, tail on the next line
+  9-2-b:
+    [1-1,
+     1-2]
+  9-3-c:
+    - 1-1
+    - 1-2   # comment
+  9-4-d: []
+  9-5-e:
+other: 1
+"""
+d = h.parse_story_dependencies(src)
+ok(d == {"9-1-a": ["1.10", "2-3", "ext-sign", "4.1"], "9-2-b": ["1-1", "1-2"], "9-3-c": ["1-1", "1-2"],
+         "9-4-d": [], "9-5-e": []}, f"Y1 all shapes {d}")
+t, j = h.unfold_story_dependencies(src)
+ok(j == ["9-1-a"] and "  9-1-a: [1.10, 2-3, 'ext-sign', 4.1]\n" in t and h.parse_story_dependencies(t) == d,
+   f"Y2 unfold joins the folded list, same result {j}")
+for bad, m in (("story_dependencies:\n  a: [1, 2,\n", "unclosed"), ("story_dependencies:\n  a: [1]\n    junk\n", "junk"),
+               ("story_dependencies:\n  a: [1,\nb: 2\n", "next key")):
+    try:
+        h.parse_story_dependencies(bad)
+        ok(False, f"Y3 {m} raises")
+    except h.DependencyParseError:
+        ok(True, f"Y3 {m} raises")
+PY
+)"
+while IFS= read -r ln; do
+    case "$ln" in ok\ *) ok "${ln#ok }" ;; *) bad "${ln#BAD }" ;; esac
+done <<< "$OUT"
+
 echo ""
 echo "parked_deps_test: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" = 0 ]

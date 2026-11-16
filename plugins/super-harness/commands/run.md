@@ -1,6 +1,6 @@
 ---
 description: 多路并行跑 sprint：按 depends_on 挑出可并行的 story，每条 story 开一个独立 worktree + headless claude worker 跑流水线的 B0-B3，主 worktree 串行合流（可选合流验证）并执行 build-sync 和 epic retro
-argument-hint: '[--slots <N>] [--dry-run]'
+argument-hint: '[--slots <N>] [--epic <N|N-M|N,M>] [--dry-run]'
 allowed-tools: Bash, Read, Write, Agent, AskUserQuestion
 ---
 
@@ -47,12 +47,13 @@ Bash({
 2. `bash .claude/harness/scripts/check_bmad_runtime.sh`，`STATUS=fail` 时 halt（§8），贴出 `REMEDIATION=` 行。
 2.5. retro_action_items 写法检查：`python3 .claude/harness/scripts/sprint-status.py migrate-retro-items --check`。退出码 3 表示还有 harness-zh ≤ 0.1.39 的旧写法，BMad 6.12 的 retro 脚本会因此失败。主 worktree 干净时先跑 `python3 .claude/harness/scripts/sprint-status.py migrate-retro-items`，再跑 `python3 .claude/harness/scripts/harness-commit.py retro-migrate -`，按 P§−1 (d) commit（位参 key 用 `-` 占位）；不干净时（例如上次收口被打断，见第 3 步）这次先不迁移，告诉用户一行，留到下次启动。
 2.6. 依赖写法检查：`python3 .claude/harness/scripts/sprint-status.py flatten-deps --check`。退出码 3 表示 `development_status` 里还有多行块写法，BMad 6.12.4 的 retro 会把块里已经 done 的 story 算成未完成（issue #14）。主 worktree 干净时跑 `python3 .claude/harness/scripts/sprint-status.py flatten-deps`，再跑 `python3 .claude/harness/scripts/harness-commit.py deps-migrate -` 按 P§−1 (d) commit，告诉用户一行：依赖已挪到顶层 `story_dependencies`，调度结果不变。退出码 4 时把 stderr 的 `PROBLEM=` 行转告用户，不 halt。不干净时留到下次启动。
-3. 取调度锁，固定本次运行的 sprint 分支：`SH start-run`，带 `--slots N` 参数时加上 `--slots N`，没带时加 `--reset-slots`。
+3. 取调度锁，固定本次运行的 sprint 分支：`SH start-run`，带 `--slots N` 参数时加上 `--slots N`，没带时加 `--reset-slots`。带 `--epic` 参数时原样加上 `--epic <值>`（用户写成 `--epic 1 ~ 3` 这样带空格的也照传，脚本会拼起来），没带时加 `--all-epics`。范围写进 `run.json`，会话被压缩或换会话后照样生效，你不用自己记，也不用在每轮 tick 里自己过滤。
+   - `--epic` 写法不对时输出 `STATUS=halt`，把 `REASON=` 和 `HINT=` 告诉用户，执行 `SH end-run`，然后结束。
    - 退出码 4、`STATUS=locked`：另一个仍然活着的会话正在调度这个仓库（`LOCK_PID=`、`LOCK_SINCE=`）。两个会话同时调度会互相删掉对方的 lane、同时合流同一路，所以不要继续。把 `REASON=` 告诉用户，然后结束。用户确认那个会话已经不再调度（卡住了，或者要换到这个会话接手）并明确同意之后，才执行 `SH start-run --take-over`（`--slots` 参数照旧），再从这一步继续。持锁的会话退出后锁自动失效，下次 start-run 会直接收回（输出 `LOCK_RECLAIMED=stale`）。
    - `MAIN_CLEAN=false`：halt，贴出 `DIRTY=` 行，执行 `SH end-run` 释放调度锁。合流需要干净的主 worktree。刚跑完 `/super-harness:init` 或 `update` 时，脏文件通常是 `.gitignore`、`.claude/harness/harness-project-config.yaml`、`.claude/harness/parallel.yaml` 和新建的 `deferred-work.md`：提示用户按 init §5 把它们提交（仓库还没有任何 commit 时先做一次初始提交），不要替用户提交。
    - `MAIN_CLEAN=resumable`：上次收口在 sync 步骤中途被打断（marker 已写或 build-sync 已暂存，还没 commit），脏文件都属于 `RESUMABLE_LANES=` 里的 lane。照常继续：tick 会先给出 `post-merge`，§4 的 `postmerge` 会给出 `NEXT=sync`，重跑 build-sync 时这些改动会一起提交。告诉用户一行「接着上次中断的收口：<KEY>」。
 4. `--dry-run`：执行 `SH plan` 和 `SH board`，把输出原样给用户，执行 `SH end-run`，然后退出。不 prepare，不 launch。
-5. 给用户一行开场：sprint 分支、slot 数、就绪的 story 数（来自 `SH tick` 的 `launch` 和 `waiting`）。start-run 输出里有 `WARN=parallel.yaml 的 worker_model 留空` 时，把这行转告用户（worker 会跟着别的会话的 `/model` 变）；有 `DECISIONS_PENDING=` 时说一句收件箱里还有几条待确认。
+5. 给用户一行开场：sprint 分支、slot 数、就绪的 story 数（来自 `SH tick` 的 `launch` 和 `waiting`）。start-run 输出 `SCOPE_EPICS=` 不是 `all` 时，开场里写上「只跑 epic <范围>」，有 `WARN=sprint-status.yaml 里没有 epic ...` 时一并转告。start-run 输出里有 `WARN=parallel.yaml 的 worker_model 留空` 时，把这行转告用户（worker 会跟着别的会话的 `/model` 变）；有 `DECISIONS_PENDING=` 时说一句收件箱里还有几条待确认。
 
 上次运行留下的 lane 不需要特殊处理，`SH tick` 会从磁盘状态把它们读出来。
 
@@ -64,7 +65,7 @@ Bash({
 python3 .claude/harness/scripts/superh.py tick
 ```
 
-先看 `problems`，非空就 halt（§8）。否则按 `next_action` 分派：
+先看 `problems`，非空就 halt（§8）。tick 没有输出 JSON、只输出 `STATUS=halt` 时（例如 sprint-status.yaml 的 `story_dependencies` 有读不懂的行，issue #33），同样按 §8 halt，贴出 `REASON=` 和 `HINT=`。否则按 `next_action` 分派：
 
 | next_action | 做什么 |
 |---|---|
@@ -75,10 +76,12 @@ python3 .claude/harness/scripts/superh.py tick
 | `disk-cleanup` | 磁盘余量低于 `disk_min_free_gb`，没有 lane 在跑，配了 `disk_cleanup_command`。按「后台命令」的方式执行 `SH disk-cleanup`（见 §6.6） |
 | `disk-low` | 磁盘余量不足，没有 lane 在跑，清理命令没配或已经执行过。按 §8 halt（见 §6.6） |
 | `disk-retry` | 余量回来了，`disk_retry` 里有因磁盘写满停下的 lane。执行 `SH retry --disk-full`，回到本节开头 |
+| `mem-retry` | 内存回来了，`mem_retry` 里是一路因内存吃紧被回收的 lane（一次只给一路）。执行 `SH retry <KEY>`，回到本节开头 |
+| `mem-wait` | 有 lane 因内存被回收、或内存低于阈值挡住了派发，没有别的事可做。按「后台命令」的方式执行 `SH mem-wait`（见 §6.7），然后结束本轮 |
 | `launch` | 执行 §2 |
 | `wait` | 执行 §6 |
-| `stalled` | 执行 §7 |
-| `finished` | 执行 §9 |
+| `stalled` | 执行 §7。限定了范围时，范围内还有 story 没做完，但都被挡住了（外部条件、依赖、停住的 lane） |
+| `finished` | 执行 §9。用 `--epic` 限定了范围时（tick 的 `scope` 不是 null），这表示范围内的 story 都做完了，范围外的不算 |
 
 做完一步就回到本节开头重新 tick，不要依赖上一轮的 JSON。
 
@@ -86,14 +89,18 @@ python3 .claude/harness/scripts/superh.py tick
 
 每一轮都检查 `attention`。出现了新的条目（和你上次告诉用户的不同），就用一行告诉用户：key、阶段、detail、接手命令（`takeover` 字段）。然后继续循环，不要等用户回复。处理规则：
 
-- `crashed`：worker 进程丢失，通常是上一个会话结束了。同一路第一次出现时自动执行 `SH retry <KEY>`，下一轮会重新 launch；worker 会按 harness-state 续作。第二次再出现就留给用户。retry 输出 `STATUS=halt`、说 worktree 里有没提交的半成品时，不要自己加 `--reset`，这一路留给用户，把 `REASON=` 和 `DIRTY=` 行转告用户。retry 输出里有 `ORPHAN_CONTAINER=` 行时同样转告。
+- `crashed`：worker 进程丢失，通常是上一个会话结束了。同一路第一次出现时自动执行 `SH retry <KEY>`，下一轮会重新 launch；worker 会按 harness-state 续作。第二次再出现就留给用户。retry 输出 `STATUS=halt`、说 worktree 里有没提交的半成品时，不要自己加 `--reset`，这一路留给用户，把 `REASON=` 和 `DIRTY=` 行转告用户。retry 输出里有 `ORPHAN_CONTAINER=` 行时同样转告。retry 输出里的 `KEEP_PATCH=` 是信息行：上一次 worker 在 B1 的 bad_spec 回环里回退代码前存的补丁，工作树里已经没有这些改动，worker 的 prompt 会带上它。
 - `blocked` / `failed` / `held` / `conflict`：留给用户，不自动重试。worker 已经按 P§3.3 先自己处理过，能到这里的多半是 answer-policy「必须人工确认」的事、reopen 到了上限，或者是机械故障之外的问题。`held` 且 `HOLD_KIND=env` 的是环境没起来（§2 第 3 步）。
 - `parallel.yaml` 设了 `blocked_policy: continue` 时，tick 的 `stuck_released` 列出这些停住的 lane：它们不再挡串行顺序、epic 屏障和 retro 屏障，后面不依赖它们的 story 照常派发（声明了依赖的仍然等）。开场或第一次出现时告诉用户一行。
+
+每一轮也看 `flaky_repeat`（issue #37）：同一个测试用例在两路以上被 worker 判为负载抖动。出现新的用例时用一行告诉用户：用例名、哪几路、当时的 load average，请用户决定修用例还是 `SH flaky --known "<用例>" --note "<原因>"` 登记为已知抖动。不等回复，继续循环，也不要自己改用例。
 
 每一轮也看 `decisions_pending`。有新编号时（worker 按推荐项代答的，或你自己 `decide` 记的），用一行告诉用户：编号、story、问题、采用了什么，提示「有空时 `SH confirm --all` 或推翻某一条」。不等回复，继续循环。
 - `quota`：tick 已经停止派发新 lane，`launch` 和 `queued` 都是空的（`quota_hold: true`）。等在跑的 lane 全部结束后，按 §8 halt。
 - `disk_full`：这一路因为磁盘写满停下（worker 回报 `disk_full`，或输出里有 `No space left on device` 这类报错，或进程丢失时余量不足），不算代码问题。告诉用户一行，不要自己 retry：余量回来后 tick 给出 `disk-retry`（每路最多自动 2 次）。到了上限的仍在 `attention` 里，留给用户。
 - `disk.ok` 为 false：磁盘余量低于 `disk_min_free_gb`。见 §6.6。
+- `reclaimed`：worker 没有回报就没了，最后两分钟里可用内存低于 `mem_min_available_gb`，像是内存吃紧时被宿主回收（issue #34）。不算代码问题，也不要按 `crashed` 马上 retry，按原来的并发重派多半会再被回收一次。告诉用户一行，建议先停掉不用的容器。内存回来后 tick 给出 `mem-retry`，一次一路，每路最多自动 2 次；到了上限的仍在 `attention` 里，留给用户。
+- `memory.ok` 为 false：可用内存低于 `mem_min_available_gb`。见 §6.7。
 
 ## 2. 启动 lane
 
@@ -115,6 +122,8 @@ python3 .claude/harness/scripts/superh.py tick
    ```
    worker 跑完时你会收到通知。读这条命令的输出：
    - 第一行是 `STATUS=disk-low`：磁盘余量不足，worker 没有启动，lane 原样留着。回到 §1，余量回来后 tick 会再把它放进 `queued`。
+   - 第一行是 `STATUS=mem-low`：可用内存低于阈值，worker 没有启动，lane 原样留着。回到 §1。
+   - `STAGE=reclaimed`：worker 被回收了（见 §1 的 `reclaimed`），输出里的 `MEM=` 是现在的余量。回到 §1。
    - `SPEC_RESTORED=`：这一路的 spec 只剩很少的字节（多半是磁盘写满时被截断），脚本已经从备份恢复，短版本另存了一份。转告用户一行。`WARN=spec ...` 同样转告。
    - 有 `ORPHAN_CONTAINER=` 行时，把容器 id 和名字转告用户：worker 退出后还挂载着这一路 worktree 的容器，多半是子 agent 起的、没人管了。不要自己停，由用户确认。
    - 第一行是 `STATUS=halt` 且有 `HOLD_KIND=env`：`parallel.yaml` 配了 `env_check_command`，环境没就绪，`env_up_command` 也没能把它起来，worker 没有启动。这一路记为 held，把 `REASON=` 和 `ENV_OUTPUT<<` 段转告用户，环境好了之后 `SH retry <KEY>`。
@@ -137,12 +146,18 @@ python3 .claude/harness/scripts/superh.py integrate <KEY> 2>&1; echo "SUPERH_EXI
 
 输出里有 `NOTE=上次 integrate 在运行中被打断` 时，说明上一次合流被杀掉了（会话结束等），这次从断点继续，不用处理。同一路被打断超过 2 次，脚本会把它挂起（`HOLD_KIND=interrupted`），不会无限重跑。
 
-- 退出码 0：记下输出里的 `CODEX_SKIP_REASON=`、`FOLLOWUP_NOTE=`，以及 `BUILD_VERIFY<<` 段里的 `BASELINE_REVISION=`（有 `BASELINE_REVISION_REBASED=` 时改用它），进入 §4。这一路被 rebase 过时会有 `REWRITTEN=<旧 hash> → <新 hash>` 行和 `REWRITE_RECORDED=`：脚本已经把新旧 hash 的对应表追加到 spec 末尾，并在 codex 报告 frontmatter 加了 `head_rebased:`，原文不改，不用处理。`SPEC_DECISIONS_IMPORTED=` 同 §2。输出里有 `RECOVERED=already-merged` 时，说明上一次合流已经 ff 成功、只是没记下来，照样进入 §4；有 `WARN=` 行时把它转告用户。
-- 退出码 3（`STATUS=conflict`）：派一个合流冲突子 agent。
-  1. Read `.claude/harness/prompts/merge-fix.md`，替换占位符：`{{KEY}}`；`{{WORKTREE}}` 取输出的 `WORKTREE=`；`{{CONFLICT_FILES}}` 取所有 `CONFLICT_FILE=` 行，用顿号连接；`{{SPEC}}` 取 `cd <WORKTREE> && python3 .claude/harness/scripts/harness-state.py <KEY> --story-md` 的输出，失败就留空。
+- 退出码 0：记下输出里的 `CODEX_SKIP_REASON=`、`FOLLOWUP_NOTE=`，以及 `BUILD_VERIFY<<` 段里的 `BASELINE_REVISION=`（有 `BASELINE_REVISION_REBASED=` 时改用它），进入 §4。这一路被 rebase 过时会有 `REWRITTEN=<旧 hash> → <新 hash>` 行和 `REWRITE_RECORDED=`：脚本已经把新旧 hash 的对应表追加到 spec 末尾，并在 codex 报告 frontmatter 加了 `head_rebased:`，原文不改，不用处理。`SPEC_DECISIONS_IMPORTED=` 同 §2。输出里有 `RECOVERED=already-merged` 时，说明上一次合流已经 ff 成功、只是没记下来，照样进入 §4；有 `WARN=` 行时把它转告用户。下面这些是信息行，用一行告诉用户即可，不用处理：
+  - `RENUMBERED=`、`RENUMBER_REF=`、`RENUMBER_COMMIT=`：`parallel.yaml` 的 `sequences` 声明的递增编号（数据库迁移等）和先合入的路撞了号，脚本已经把这一路新建的文件顺延到后面，并改了本路文件里对旧文件名的引用（issue #35）。
+  - `SUBMODULE_MERGED=`、`SUBMODULE_MAINLINE=`、`SUBMODULE_UPDATED=`：子模块指针冲突脚本已经在子模块里合并好了，子模块主线快进、主 worktree 的子模块检出已更新（issue #36）。
+  - `FLAKY_RECORDED=`：这一路按负载抖动处理过的测试用例已写进 spec（issue #37）。
+  - `NOTE=lane 被手工 rebase 到了更新的 sprint 分支提交上`：合流冲突子 agent 重新 rebase 过，脚本已改用新的起点比对。
+- 退出码 3（`STATUS=conflict`）：先看 `MERGE_FIX=`，要不要派子 agent 由脚本判断，你不用翻 git log。`parallel.yaml` 配了 `submodules` 时，子模块指针和兼容清单的冲突脚本已经处理过；还留在 `CONFLICT_FILE=` 里的子模块路径是子模块里真有代码冲突（输出有 `SUBMODULE_CONFLICT=` 说明原因），照常交给子 agent，不用在 prompt 后面追加子模块的处理步骤。
+  - `MERGE_FIX=person`：不派子 agent。告诉用户一行（`CONFLICT_ATTEMPT=`、`MERGE_FIX_REASON=`、冲突文件），这一路留在 conflict 状态，回到 §1。这几种情况会是 `person`：sprint 分支没动、还是上次没解完的同一处冲突；sprint 分支前进了，但新合入的提交没改过这次的冲突文件；这一路已经冲突超过 3 次。
+  - `MERGE_FIX=allowed`：派一个合流冲突子 agent。第一次冲突都是 `allowed`。第二、三次冲突要满足两点才是 `allowed`：上次冲突解完之后 sprint 分支又合入了别的路，并且新合入的提交改过这次的冲突文件（issue #33）。
+  1. Read `.claude/harness/prompts/merge-fix.md`，替换占位符：`{{KEY}}`；`{{WORKTREE}}` 取输出的 `WORKTREE=`；`{{CONFLICT_FILES}}` 取所有 `CONFLICT_FILE=` 行，用顿号连接；`{{CONFLICT_ATTEMPT}}` 取 `CONFLICT_ATTEMPT=`；`{{CONFLICT_WITH}}` 取所有 `CONFLICT_WITH=` 行（story key），用顿号连接，没有就写「（没认出来，看 `CONFLICT_COMMIT=`）」并把 `CONFLICT_COMMIT=` 行附在后面；`{{SPEC}}` 取 `cd <WORKTREE> && python3 .claude/harness/scripts/harness-state.py <KEY> --story-md` 的输出，失败就留空。
   2. 用前台 Agent 运行（`subagent_type: "general-purpose"`，`description: "Resolve merge conflict <KEY>"`，显式传 `run_in_background: false`，不传可能会放到后台）。
   3. 返回的第一行是 `NEEDS_PERSON:` 时，把原因告诉用户，这一路留在 conflict 状态，回到 §1。
-  4. 否则按同样的后台方式重跑 `SH integrate <KEY>`。退出码 0 进入 §4；再次返回 3 时不再派第二个子 agent，告诉用户，回到 §1。
+  4. 否则按同样的后台方式重跑 `SH integrate <KEY>`。退出码 0 进入 §4；再次返回 3 时，回到本条开头，按新输出的 `MERGE_FIX=` 处理。派过第二个子 agent 的，用一行告诉用户：第几次冲突、和哪一路冲突。
 - 退出码 4：`STATUS=busy` 表示这一路已经有一个 integrate 在运行，不要动它，回到 §1；`STATUS=locked` 按 §8 全局 halt。
 - 退出码 5：`STATUS=disk-low` 是磁盘余量不足，合流还没开始；`STATUS=disk-full` 是 build-verify 或 `verify_command` 因为磁盘写满失败，不算代码问题，这一路仍是 integrating，sprint 分支没有被改动。两种都告诉用户一行（`disk-full` 附上 `REASON=`），回到 §1：tick 在余量回来之前不会再给出这一路的合流。同一路连续 3 次 `disk-full` 会被挂起（`HOLD_KIND=disk`）。
 - 退出码 1，按下面的顺序判断：
@@ -157,6 +172,8 @@ python3 .claude/harness/scripts/superh.py integrate <KEY> 2>&1; echo "SUPERH_EXI
      | `rebase` | rebase 没能启动、`rebase --continue` 失败，或推进步数超限 |
      | `disk` | 合流验证连续 3 次因磁盘写满失败（前两次是 `STATUS=disk-full`，不挂起） |
      | `ledger` | rebase 之后 `deferred-work.md` 里有 FU 的内容和 lane、sprint 分支各自写的对不上（例如历史行挂到了别的 FU 下面），`LEDGER_FU=` 列出这些 FU |
+     | `sequence` | 合流前顺延递增编号没成功（`sequence_renumber_command` 失败、目标文件已存在），贴 `RENUMBER_OUTPUT<<` 段。lane 已退回顺延之前 |
+     | `submodule` | 子模块自动合并之后 `submodule_check_command` 没通过，贴 `SUBMODULE_CHECK<<` 段 |
      | `branch-missing` / `worktree-missing` | lane 分支或 worktree 不在了 |
      | `interrupted` | integrate 连续被打断超过 2 次 |
      | `retry-limit` | sprint 分支在合流期间被改动，连续 3 次重试都没成功 |
@@ -181,7 +198,7 @@ python3 .claude/harness/scripts/superh.py postmerge <KEY>
 |---|---|
 | `sync` | 1. `MARKER=write` 时，按 P§1 B2.1 a) 的格式写 `<KEY>.codex-skipped.json`：reason 取 `CODEX_SKIP_REASON=`，`BASE` 取 integrate 输出的 `BASELINE_REVISION_REBASED`，没有就取 `BASELINE_REVISION`，都没有就取 `git rev-parse harness/<KEY>/start`。`MARKER=present` 或 `none` 时不要写，也不要重写已有的 marker。<br>2. 按 P§1 B4 执行 `harness-commit.py build-sync <KEY>`：STATUS=ok 时 commit，然后立刻 `git tag harness/<KEY>/done`；STATUS=skip 时不 commit，但同样立刻打这个 tag（否则 `postmerge` 会一直停在 `sync`）。然后输出 deferred-work 趋势。`STATUS=halt` 时全局 halt（§8）：这时主 worktree 可能有已 stage 的改动，继续合流只会把问题叠上去。 |
 | `tag` | build-sync 已经 commit，只差 tag：`git tag harness/<KEY>/done` |
-| `finish` | `SH mark <KEY> --phase done`，然后 `SH cleanup <KEY>`（配了 `lane_cleanup_command` 时它在删 worktree 前执行，可能要跑一会儿，用后台方式运行）。输出里的 `RESOURCE_RELEASED=`、`HOOK=... ok` 是信息行；`WARN=`（资源没释放掉、清理命令失败）转告用户，不 halt。给用户一行进度：`<KEY> 已完成（M/N），在跑 <running 数> 路`；`FOLLOWUP_NOTE=` 非空时作为第二行附上 |
+| `finish` | `SH mark <KEY> --phase done`，然后 `SH cleanup <KEY>`（配了 `lane_cleanup_command` 时它在删 worktree 前执行，可能要跑一会儿，用后台方式运行）。输出里的 `RESOURCE_RELEASED=`、`HOOK=... ok`、`SUBMODULE_BRANCH_DELETED=` 是信息行；`WARN=`（资源没释放掉、清理命令失败）转告用户，不 halt。给用户一行进度：`<KEY> 已完成（M/N），在跑 <running 数> 路`；`FOLLOWUP_NOTE=` 非空时作为第二行附上 |
 | `halt` | 全局 halt（§8），贴出 `REASON=` 和 `HARNESS_STATE_RAW=` |
 
 不要在 `postmerge` 之外自己判断「这一步做过了没有」，也不要对已经存在的 tag 再执行 `git tag`。
@@ -232,6 +249,17 @@ tick 的 `disk` 字段是各分区的可用空间和各自的阈值（`parallel.
 - `next_action = disk-low`：没有 lane 在跑，余量还是不够，也没有能自动执行的清理了。按 §8 halt，把 `disk` 字段里低于阈值的分区和余量告诉用户，请用户腾出空间（或调低 `disk_min_free_gb`）后重新执行本命令。
 - 不要自己删文件腾空间，也不要改 `parallel.yaml`。
 
+## 6.7 内存和编译令牌（issue #34）
+
+tick 的 `memory` 字段是可用内存和阈值（`parallel.yaml` 的 `mem_min_available_gb`；默认 auto，总内存的 10%，最多 4G）。`memory.ok` 为 false 时，tick 不再给出 `launch` 和 `queued`，在跑的 lane 照常跑。有 lane 因内存被回收（`reclaimed` 非空）时，新 story 也先不派发，被回收的几路排在前面。
+
+- 第一次看到 `memory.ok` 为 false 时，告诉用户一行：可用内存多少、阈值多少，新 lane 先停下。
+- `next_action = mem-retry`：执行 `SH retry <mem_retry 里那一个 KEY>`。重排之后的 10 分钟里（`mem_retry_warmup`）不重排下一路，先看这一路跑起来之后内存够不够。
+- `next_action = mem-wait`：按「后台命令」的方式执行 `SH mem-wait`（`command` 写成 `python3 .claude/harness/scripts/superh.py mem-wait 2>&1; echo "SUPERH_EXIT=$?"`），然后结束本轮。内存回到阈值以上、并且过了观察期时它会退出（最多等 30 分钟，`STATUS=timeout` 也退出），你被唤醒后从 §1 继续。`STATUS=busy` 说明已经有一个在等，回到 §1。
+- 不要自己停容器、杀进程腾内存，也不要改 `parallel.yaml`。内存一直不回来时，告诉用户哪几路在等，请用户腾出内存。
+
+`parallel.yaml` 配了 `build_slots` 时，整台机器同一时间最多这么多路在编译。worker 和子 agent 的编译、测试命令经过 `SH build-slot -- <命令>`，integrate 跑 `verify_command` 时自己拿令牌（输出 `BUILD_SLOT=waiting` 说明在等）。等令牌的 lane 在 `SH board` 的「进行中」里标着「等编译令牌 N 分钟」，tick 的 `build_slots` 字段列出谁在编译、谁在等。这些都不用你处理。
+
 ## 7. 停滞
 
 `next_action = stalled` 表示没有在跑的 lane，也没有可启动的 story，但 sprint 还没完成。执行 `SH board` 和 `SH plan`，把「需要你处理」的部分和等待原因原样给用户，执行 `SH end-run` 释放调度锁（否则用户在别的终端里执行下面这些命令会得到 `STATUS=locked`）。
@@ -247,6 +275,7 @@ tick 的 `disk` 字段是各分区的可用空间和各自的阈值（`parallel.
   合流冲突手工解决后：git add 解决好的文件，重新执行 /super-harness:run（会从 rebase 现场继续）
   合流挂起（held）的：按看板「接手」一行处理后，python3 .claude/harness/scripts/superh.py integrate <KEY>
   磁盘写满停下的：    腾出空间后 python3 .claude/harness/scripts/superh.py retry --disk-full
+  内存回收停下的：    腾出内存后 python3 .claude/harness/scripts/superh.py retry <KEY>（一次一路）
   放弃某一路：        python3 .claude/harness/scripts/superh.py abandon <KEY> --yes
 ```
 
@@ -272,7 +301,7 @@ halt 时先执行一次 `SH board`，把输出贴在 halt 说明前面，让用�
 1. 执行 `SH board`，贴出结果。
 2. 执行 P§2 收尾提醒（codex-skipped 通知框 + report-issue 提示）。
 3. 执行 `SH end-run --finished` 释放调度锁。`parallel.yaml` 配了 `env_down_command` 时它会接着把环境停掉，输出 `ENV_DOWN=failed` 时转告用户。还占着的资源也在这时执行 `resource_release`，`RESOURCE_RELEASE_FAILED=` 同样转告。
-4. 一行总结：完成的 story 数、跑过 retro 的 epic、收件箱里还有几条待确认（`DECISIONS_PENDING=`，有的话附上 `SH decisions` 的输出）。
+4. 一行总结：完成的 story 数、跑过 retro 的 epic、收件箱里还有几条待确认。限定了范围时说明是「epic <范围> 已完成」，再附上范围外还有几条没做（tick 的 `scope.out_of_scope_pending`）（`DECISIONS_PENDING=`，有的话附上 `SH decisions` 的输出）。
 
 ## 参数
 
@@ -280,4 +309,5 @@ halt 时先执行一次 `SH board`，把输出贴在 halt 说明前面，让用�
 |---|---|
 | 无 | 按 `.claude/harness/parallel.yaml` 的 `max_slots` 跑完所有能跑的 story |
 | `--slots <N>` | 本次运行改用 N 路并发（写进 `.git/super-harness/run.json`，下次不带参数时恢复成 `parallel.yaml` 的值） |
+| `--epic <范围>` | 只派发这些 epic 的 story：`3`、`1-3`、`1~3`、`1,2,5`。范围外的不派发，已经在跑的照常跑完合流；范围内做完时 tick 给出 `finished`。写进 `run.json`，下次不带参数时清掉 |
 | `--dry-run` | 只打印就绪分析和看板 |

@@ -266,8 +266,47 @@ BUILD_CONTRACT_BLOCK = f"""**bmad-build-auto 调度契约（harness 强制）**�
 BUILD_DEFERRED_NOTICE_BLOCK = """**Deferred-work 注入提示（C11）**：「Build intent」里可能带一段 `## Deferred-work 待消化提示（auto-injected by C11）`，由主 agent 用 `grep_pending_deferred_for_story.sh <KEY>` 生成，列出 target 指向本 story、仍 open 的 FU 条目；`[epic-backlog]` 之后是本 epic 没指定 story 的遗留项（`[target:Epic N]`），门槛更高，本 story 本来就要改到那块代码才纳入。它是规划阶段的参考上下文，不是额外目标：按 `bmad-build-auto-suffix.md` §3 处理（自然范围内的写成 task + ledger 翻转 task，会膨胀范围的放过）。为空时跳过。"""
 
 
+BUILD_SLOT_CMD = "python3 .claude/harness/scripts/superh.py build-slot --"
+
+
+def _build_slots() -> int:
+    """super-harness launch exports SUPERH_BUILD_SLOTS (parallel.yaml build_slots) to
+    the worker; > 0 means compiles go through `superh.py build-slot` (issue #34)."""
+    try:
+        return max(0, int(os.environ.get("SUPERH_BUILD_SLOTS") or 0))
+    except ValueError:
+        return 0
+
+
+def _slotted(cmd: str) -> str:
+    return cmd if not _build_slots() or "build-slot" in cmd else f"{BUILD_SLOT_CMD} {cmd}"
+
+
+def _build_slot_block() -> str:
+    n = _build_slots()
+    return (f"**编译令牌（super-harness build_slots: {n}）**：整台机器同一时间最多 {n} 路在编译，多了会把内存吃光，"
+            f"worker 会被宿主回收。编译、测试命令（项目验证命令，cargo / npm / mvn / go / gradle 的 build、test、check、"
+            f"clippy 之类）一律写成 `{BUILD_SLOT_CMD} <命令>`，复合命令整条加引号："
+            f"`{BUILD_SLOT_CMD} 'cd crates/x && cargo test'`。拿不到令牌时它会等，没有输出，这是正常的，"
+            f"不要因此中断、重试或改成不经过它的写法。你再派子 agent 时把这一段原样带上。")
+
+
+FLAKY_STAGES = {"2", "3", "4", "5", "chore"}
+
+FLAKY_BLOCK = """**全量测试按负载抖动处理时要留下依据（issue #37）**：全量测试失败、把失败的用例单独重跑又通过，想按「负载抖动」处理继续往下走时，先执行
+
+```
+python3 .claude/harness/scripts/superh.py flaky <story key> --test '<失败的用例名>' --excerpt-file <存着失败输出的文件>
+```
+
+- 每个失败的用例一个 `--test`，名字写成测试框架报出来的全名（如 `crate::mod::tests::waits_for_event`、`TestFoo/sub_case`）。`--excerpt-file` 放失败输出里关键的那几行（断言、超时、panic 信息），没有文件就用 `--excerpt '<几行原文>'`。命令会自己记下当时的 load average 和 CPU 数。
+- 说不出是哪个用例失败的（输出被截断、没留下来），不能按抖动处理：重跑一次全量测试拿到用例名；还是拿不到就按失败处理。
+- 命令输出 `REPEATED=` 时，这个用例已经在别的 story 里被判为抖动过，在返回报告里写一句，不要自己改用例或跳过它。
+- 在 spec 的验证记录（`## Auto Run Result` 或 Verification）里写一行：哪些用例按负载抖动处理、单独重跑通过、当时的 load average。"""
+
+
 def _verification_block() -> str:
-    cmds = [ln.strip() for ln in get_verification_commands().splitlines() if ln.strip()]
+    cmds = [_slotted(ln.strip()) for ln in get_verification_commands().splitlines() if ln.strip()]
     if not cmds:
         return "**项目级验证命令**：harness-project-config.yaml 未配置 verification 命令；spec `## Verification` 按 bmad-build-auto 默认规则填写。"
     bullets = "\n".join(f"- `{c}`" for c in cmds)
@@ -368,16 +407,18 @@ def write_suffix_file(stage: str, text: str) -> str:
 
 
 def build_suffix(stage: str) -> str:
+    slot = [_build_slot_block()] if _build_slots() else []
     blocks = []
     if stage == "build":
-        blocks = [BUILD_CONTRACT_BLOCK, BUILD_DEFERRED_NOTICE_BLOCK, _verification_block(),
-                  TASK_TOOLS_BAN_BLOCK, BUILD_SELF_REPORT_BLOCK, BUILD_ANSWER_POLICY_NOTE,
+        blocks = [BUILD_CONTRACT_BLOCK, BUILD_DEFERRED_NOTICE_BLOCK, _verification_block(), *slot,
+                  FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK, BUILD_SELF_REPORT_BLOCK, BUILD_ANSWER_POLICY_NOTE,
                   ANSWER_POLICY_BLOCK]
         return "\n\n---\n\n".join(blocks)
     if stage == "implement":
-        blocks = [Q6_FULLSTACK_REVIEW_BLOCK, IMPLEMENT_MARKER_BLOCK, TASK_TOOLS_BAN_BLOCK,
+        blocks = [Q6_FULLSTACK_REVIEW_BLOCK, IMPLEMENT_MARKER_BLOCK, *slot, FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK,
                   ANSWER_POLICY_BLOCK]
         return "\n\n---\n\n".join(blocks)
+    blocks += slot
     if stage in RESUME_STAGES:
         blocks.append(resume_block(stage))
     if stage in DEFERRED_SCAN_STAGES:
@@ -392,6 +433,8 @@ def build_suffix(stage: str) -> str:
         blocks.append(NO_PROCESS_MARKER_BLOCK)
     if stage in FIX_MARKER_STAGES:
         blocks.append(FIX_MARKER_BLOCK)
+    if stage in FLAKY_STAGES:
+        blocks.append(FLAKY_BLOCK)
     if stage in TASK_TOOLS_BAN_STAGES:
         blocks.append(TASK_TOOLS_BAN_BLOCK)
     if stage in GIT_STATUS_STAGES:

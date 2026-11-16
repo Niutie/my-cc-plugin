@@ -126,6 +126,60 @@ disk_check_paths: []
 disk_min_free_gb: auto
 disk_cleanup_command: ''
 
+# 内存（issue #34）。可用内存（/proc/meminfo 的 MemAvailable）低于 mem_min_available_gb（单位 GB）时
+# 不派发新 lane，看板写明当前余量；在跑的 lane 不受影响，内存回来后自动恢复。0 = 不检查；
+# 读不到 /proc/meminfo（不是 Linux）时也不检查。默认 auto：总内存的 10%，最多 4G。
+# worker 没有回报就没了、最后两分钟里可用内存低于这个阈值（拿得到退出信号时还要是 SIGKILL）时，
+# 这一路记为 reclaimed（内存回收），不算 crashed：内存回来后自动续跑，几路一起被回收时一次只重排一路，
+# 每路最多自动 2 次。
+mem_min_available_gb: auto
+# 编译令牌（issue #34）。lane 照常并行写 spec、review、等 codex，只有编译这一步限路数：
+#   python3 .claude/harness/scripts/superh.py build-slot -- <命令>
+# 拿到一个令牌才运行命令，退出码是命令自己的；拿不到就等，看板上标「等编译令牌」。
+# build_slots 是整台机器同一时间最多几路在编译，0 = 不限（build-slot 直接运行命令）。
+# 设了之后：worker 和它的子 agent 会在 prompt 里收到「编译、测试命令经过 build-slot」的要求，
+# 项目验证命令在 prompt 里也带上这个前缀；verify_command 由 integrate 自己拿令牌，不用改写。
+# 嵌套调用（verification 命令本身已经写成 build-slot）直接放行，不会自己等自己。
+# 等令牌超过 build_slot_wait_min 分钟，build-slot 不运行命令，退出码 75；0 = 一直等。
+# 全量测试在负载高时容易超时（issue #37）：把它也经过 build-slot，几路就不会同时跑。
+build_slots: 0
+build_slot_wait_min: 60
+
+# 几路共用的递增编号（issue #35），例如数据库迁移 db/migrations/000005_add_x.up.sql。每一路都从开 lane 时
+# sprint 分支上的最大编号往下编，并行时会撞号。这里声明之后，合流 rebase 之前脚本比较两边：本路新建的编号
+# 和别的路先合入的撞了（或排在它们前面），就按合流顺序把本路的文件顺延到 sprint 分支最大编号之后，位数不变，
+# 同一编号的几个文件一起改；本路改过的文件里对旧文件名的引用一起换掉；结果作为 lane 上的一个提交。
+# 键是名字，值是 glob（相对仓库根目录）。编号默认取文件名开头的数字，别的写法在 sequence_patterns 里给正则，
+# 第 1 组是编号（例如 Flyway 的 '^V(\d+)__'）。
+# sequence_renumber_command：顺延之后在 lane worktree 里执行（sh -c），用来改项目里别的引用（边界清单、测试）。
+# 环境变量：SUPERH_SEQUENCE（名字）、SUPERH_RENUMBER（每行「旧编号 新编号」）、
+# SUPERH_RENUMBER_FILES（每行「旧路径 新路径」）、SUPERH_KEY / SUPERH_WORKTREE / SUPERH_MAIN_ROOT。
+# 失败时这一路记为 held，lane 退回顺延之前。超时用 hook_timeout_sec。
+# sequences:
+#   migrations: 'control-plane/internal/duo/migrations/*.sql'
+# sequence_patterns:
+#   migrations: '^(\d{6})_'
+sequence_renumber_command: ''
+
+# git 子模块（issue #36）。lane 的改动也要提交到子模块里时，每一路都会移动子模块指针，合流几乎一定冲突。
+# submodules 里列出的子模块（子模块路径 → 子模块里汇总各路改动的主线分支），指针冲突由脚本处理：
+#   1. 在子模块里把两边的提交合并（sprint 分支那边为第一个父提交），不检出、不动工作区；
+#      两边改了同一处代码时不自动合，交给合流冲突子 agent
+#   2. 父仓库的指针改成合并结果；submodule_manifests 里的清单文件，把旧提交号换成合并结果
+#      （配了 submodule_manifest_command 时改为执行它，环境变量 SUPERH_SUBMODULE_PATH /
+#      SUPERH_SUBMODULE_COMMIT / SUPERH_SUBMODULE_OLD / SUPERH_MANIFEST，在 lane worktree 里执行）
+#   3. lane 在子模块里的分支只快进到合并结果；rebase 结束后执行 submodule_check_command（例如清单校验），
+#      失败时这一路记为 held
+#   4. ff 进 sprint 分支后，子模块主线只快进（不 force、不推远端），主 worktree 执行 git submodule update
+# cleanup 时删掉这一路留在子模块里、已经并入主线的分支。之前留下的：superh.py submodule-branches [--prune]。
+# 主 worktree 里检出的子模块，指针变了都会 submodule update，不需要在这里列出。
+# submodules:
+#   vendor/upstream: main
+# submodule_manifests:
+#   vendor/upstream: [compat/upstream-commits.yaml]
+submodule_manifest_command: ''
+submodule_check_command: ''
+
 # worker（headless claude -p）的权限模式。无人值守需要 bypassPermissions；
 # 改成更严格的模式时，worker 会在需要授权的地方失败退出。
 worker_permission_mode: bypassPermissions
