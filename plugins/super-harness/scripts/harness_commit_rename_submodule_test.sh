@@ -9,7 +9,10 @@
 #   U — submodules: untracked files inside a submodule no longer show up as a
 #       dirty ` M vendor/sub` (pre-fix: step 6 halted UNSTAGED=vendor/sub after
 #       other paths were staged; build-verify reported DIRTY_WORKTREE). A moved
-#       submodule commit still counts as a change.
+#       submodule commit still counts as a change. U4/U5 (issue #41): stage 4
+#       halts with SUBMODULE_DIRTY=<path> while a tracked file inside the
+#       submodule is changed but not committed there; after the commit it
+#       stages the gitlink.
 #
 # Runs the PLUGIN SOURCE harness-commit.py inside mktemp git repos.
 # Exit code = failed case count (0 = all pass).
@@ -161,6 +164,25 @@ if [ "$EX" = 0 ] && has "STAGED=vendor/sub"; then
     ok "U3 moved submodule commit still counts as a change"
 else
     bad "U3 expected STAGED=vendor/sub, got exit=$EX out=$OUT"
+fi
+
+# issue #41: a codex fix left uncommitted edits inside the submodule; stage 4
+# would only stage the gitlink, so it halts and names the submodule
+d="$(sub_repo u4)"
+(cd "$d" && echo fixed > vendor/sub/lib.txt && echo 'print(3)' > src/a.py)
+hc "$d" 4 9-9-story
+if [ "$EX" = 1 ] && has "STATUS=halt" && has "SUBMODULE_DIRTY=vendor/sub" && grep -q '先进子模块提交' <<<"$OUT" \
+   && [ -z "$(cd "$d" && git diff --cached --name-only)" ]; then
+    ok "U4 uncommitted change inside a submodule → stage 4 halts with SUBMODULE_DIRTY, nothing staged"
+else
+    bad "U4 expected SUBMODULE_DIRTY=vendor/sub halt, got exit=$EX out=$OUT"
+fi
+(cd "$d/vendor/sub" && git -c user.email=t@t.t -c user.name=t commit -q -am fix) >/dev/null 2>&1
+hc "$d" 4 9-9-story --dry-run
+if [ "$EX" = 0 ] && has "STAGED=vendor/sub" && ! grep -q SUBMODULE_DIRTY <<<"$OUT"; then
+    ok "U5 after committing inside the submodule, stage 4 stages the gitlink"
+else
+    bad "U5 expected STAGED=vendor/sub, got exit=$EX out=$OUT"
 fi
 
 echo ""

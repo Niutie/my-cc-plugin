@@ -15,6 +15,15 @@
 #   C8 companion missing → unavailable / not_installed
 #   C9 --timeout exceeded → timeout (skipped when no timeout binary)
 #   C10 --cwd + --window-degraded → head is HEAD of --cwd, window: degraded line
+#   C11 codex focus text says not to load repo skills (issue #44)
+#   C12 no output for CODEX_STALL_SEC → stopped early, CODEX_REASON=stalled,
+#       PARTIAL_FILE / PARTIAL_SAVED hold the assistant message seen on stderr
+#   C13 output keeps coming but the deadline passes → CODEX_REASON=timeout
+#   C14 timeout: the full assistant message is taken from codex-companion's job log
+#   C15 --detach → started (exit 3); --wait-job → the run's own ok output, report written
+#   C16 --wait-job --max-wait shorter than the run → running (exit 3), later the result
+#   C17 --split-plan groups by top-level dir; --paths-file runs; --merge-batches → one
+#       report; a done batch stays DONE=yes on a second --split-plan
 #
 # 退出码 = 失败用例数。
 
@@ -32,6 +41,7 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/repo" "$T/fx"
 cat > "$T/bin/node" <<'EOF'
 #!/usr/bin/env bash
+[ -n "${FAKE_SCRIPT:-}" ] && exec bash "$FAKE_SCRIPT" "$@"
 [ -n "${FAKE_SLEEP:-}" ] && sleep "$FAKE_SLEEP"
 [ -n "${FAKE_OUT:-}" ] && cat "$FAKE_OUT"
 [ -n "${FAKE_ERR:-}" ] && cat "$FAKE_ERR" >&2
@@ -211,6 +221,148 @@ else
     fail C10 "rc=$RC out=$OUT_TXT"
 fi
 git -C "$T/repo" worktree remove --force "$T/wt" >/dev/null 2>&1 || true
+
+# C11
+FAKE_OUT="$T/fx/clean.md" FAKE_EXIT=0 FAKE_ARGS="$T/args" run
+if [ "$RC" = 0 ] && grep -q '不要加载或调用仓库里的任何 skill（.agents/skills/' "$T/args"; then
+    pass C11
+else
+    fail C11 "rc=$RC args=$(tail -1 "$T/args")"
+fi
+
+if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
+    # C12: one burst of progress, then silence
+    cat > "$T/fx/stall.sh" <<'EOF'
+echo '[codex] Starting Codex review thread.' >&2
+echo '[codex] Assistant message captured: {"verdict":"needs-attention","findings":[{"severity":"high"...' >&2
+echo '[codex] Codex error: Reconnecting... 1/5' >&2
+sleep 30
+EOF
+    rm -f "$T/repo/report.md"
+    t0=$SECONDS
+    FAKE_SCRIPT="$T/fx/stall.sh" CODEX_STALL_SEC=2 run --timeout 25
+    PF="$(val PARTIAL_FILE)"; PS="$(val PARTIAL_SAVED)"
+    if [ "$RC" = 2 ] && [ "$(first)" = "CODEX_STATUS: timeout" ] && [ "$(val CODEX_REASON)" = stalled ] \
+       && [ $((SECONDS - t0)) -lt 15 ] && [ -n "$(val CODEX_SILENT_SEC)" ] \
+       && [ -f "$PF" ] && grep -q 'Assistant message captured: {"verdict":"needs-attention"' "$PF" \
+       && [ -f "$PS" ] && case "$PS" in "$T/repo/.git/super-harness/codex-partial/9-1-foo-"*.md) true ;; *) false ;; esac \
+       && [ ! -e "$T/repo/report.md" ]; then
+        pass C12
+    else
+        fail C12 "rc=$RC out=$OUT_TXT"
+    fi
+
+    # C13: keeps talking, just slow
+    cat > "$T/fx/slow.sh" <<'EOF'
+for i in 1 2 3 4 5 6 7 8; do echo "[codex] Running command: cat src/$i.rs" >&2; sleep 1; done
+EOF
+    FAKE_SCRIPT="$T/fx/slow.sh" CODEX_STALL_SEC=3 run --timeout 3
+    if [ "$RC" = 2 ] && [ "$(first)" = "CODEX_STATUS: timeout" ] && [ "$(val CODEX_REASON)" = timeout ] \
+       && [ -z "$(val PARTIAL_FILE)" ]; then
+        pass C13
+    else
+        fail C13 "rc=$RC out=$OUT_TXT"
+    fi
+
+    # C14: the full message comes from codex-companion's job log (state dir as in lib/state.mjs)
+    cat > "$T/fx/joblog.sh" <<'EOF'
+D="$(python3 -c '
+import hashlib, os, re, subprocess, tempfile
+root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", os.path.basename(root)).strip("-")
+print(os.path.join(tempfile.gettempdir(), "codex-companion", slug + "-" + hashlib.sha256(os.path.realpath(root).encode()).hexdigest()[:16], "jobs"))
+')"
+mkdir -p "$D"
+{
+  echo "[2026-11-24T07:00:00.000Z] Starting Codex Adversarial Review."
+  echo "[2026-11-24T07:05:00.000Z] Assistant message captured: {\"verdict\":\"needs-attention\"..."
+  echo ""
+  echo "[2026-11-24T07:05:00.000Z] Assistant message"
+  echo '{"verdict":"needs-attention","findings":[{"severity":"high","title":"PUT writes back the revoked role","file":"web/roles.ts"}]}'
+} > "$D/review-abc.log"
+echo '[codex] Assistant message captured: {"verdict":"needs-attention"...' >&2
+sleep 30
+EOF
+    FAKE_SCRIPT="$T/fx/joblog.sh" CODEX_STALL_SEC=0 run --timeout 2
+    PF="$(val PARTIAL_FILE)"
+    if [ "$RC" = 2 ] && [ "$(val CODEX_REASON)" = timeout ] && [ -f "$PF" ] \
+       && grep -q 'PUT writes back the revoked role' "$PF" && grep -q '^### Assistant message$' "$PF"; then
+        pass C14
+    else
+        fail C14 "rc=$RC out=$OUT_TXT partial=$(cat "$PF" 2>/dev/null)"
+    fi
+else
+    echo "SKIP [C12-C14]: no timeout binary"
+fi
+
+# C15: --detach, then --wait-job
+rm -f "$T/repo/report.md"
+FAKE_OUT="$T/fx/findings.md" FAKE_EXIT=0 run --detach --timeout 1500
+JOB="$(val CODEX_JOB)"
+if [ "$RC" = 3 ] && [ "$(first)" = "CODEX_STATUS: started" ] && [ -d "$JOB" ]; then
+    OUT_TXT="$(cd "$T/repo" && CODEX_WAIT_POLL=1 bash "$RCR" --wait-job "$JOB" --max-wait 20)"; RC=$?
+    if [ "$RC" = 0 ] && [ "$(first)" = "CODEX_STATUS: ok" ] && [ "$(val CODEX_FINDINGS)" = 2 ] && [ -f "$T/repo/report.md" ]; then
+        pass C15
+    else
+        fail C15 "wait rc=$RC out=$OUT_TXT"
+    fi
+else
+    fail C15 "detach rc=$RC out=$OUT_TXT"
+fi
+
+# C16: --max-wait shorter than the run
+cat > "$T/fx/late.sh" <<EOF
+echo '[codex] Running command: git diff' >&2
+sleep 4
+cat "$T/fx/clean.md"
+EOF
+FAKE_SCRIPT="$T/fx/late.sh" run --detach
+JOB="$(val CODEX_JOB)"
+OUT_TXT="$(cd "$T/repo" && CODEX_WAIT_POLL=1 bash "$RCR" --wait-job "$JOB" --max-wait 1)"; RC=$?
+R1="$RC $(first) $(val CODEX_JOB) $(val ELAPSED_SEC)"
+OUT_TXT="$(cd "$T/repo" && CODEX_WAIT_POLL=1 bash "$RCR" --wait-job "$JOB" --max-wait 20)"; RC=$?
+case "$R1" in
+    "3 CODEX_STATUS: running $JOB "[0-9]*)
+        if [ "$RC" = 0 ] && [ "$(first)" = "CODEX_STATUS: ok" ] && [ "$(val CODEX_FINDINGS)" = 0 ]; then
+            pass C16
+        else
+            fail C16 "second wait rc=$RC out=$OUT_TXT"
+        fi ;;
+    *) fail C16 "first wait: $R1" ;;
+esac
+
+# C17: split by path
+mkdir -p "$T/repo/web/a" "$T/repo/web/b" "$T/repo/api"
+echo 1 > "$T/repo/web/a/x.ts"; echo 2 > "$T/repo/web/b/y.ts"; echo 3 > "$T/repo/web/z.ts"
+echo 4 > "$T/repo/api/h.go"; echo 5 > "$T/repo/README.md"
+git -C "$T/repo" add web api README.md && git -C "$T/repo" commit -q -m batchwork
+SPLIT_BASE="$(git -C "$T/repo" rev-parse HEAD~1)"
+OUT_TXT="$(cd "$T/repo" && bash "$RCR" --split-plan 2 --key 9-1-foo --base "$SPLIT_BASE")"; RC=$?
+BD="$(val BATCH_DIR)"
+# groups: . (README.md) + api (1) fit one batch; web has 3 > 2 → its own chunks of 2 and 1
+if [ "$RC" = 0 ] && [ "$(val BATCH_COUNT)" = 3 ] && [ "$BD" = "$T/repo/.git/super-harness/codex-catchup/9-1-foo" ] \
+   && [ "$(tr '\n' ' ' < "$BD/batch-1.paths")" = "README.md api/h.go " ] \
+   && [ "$(tr '\n' ' ' < "$BD/batch-2.paths")" = "web/a/x.ts web/b/y.ts " ] \
+   && printf '%s\n' "$OUT_TXT" | grep -q '^BATCH=3 FILES=1 .* DONE=no$'; then
+    for i in 1 2 3; do
+        fx="$T/fx/clean.md"; [ "$i" = 2 ] && fx="$T/fx/findings.md"
+        FAKE_OUT="$fx" FAKE_EXIT=0 FAKE_ARGS="$T/args-$i" run --paths-file "$BD/batch-$i.paths" --out "$BD/batch-$i.md"
+        [ "$RC" = 0 ] || fail C17 "batch $i rc=$RC out=$OUT_TXT"
+    done
+    OUT_TXT2="$(cd "$T/repo" && bash "$RCR" --split-plan 2 --key 9-1-foo --base "$SPLIT_BASE")"
+    OUT_TXT="$(cd "$T/repo" && bash "$RCR" --merge-batches --key 9-1-foo --base "$SPLIT_BASE" --out "$T/merged.md")"; RC=$?
+    if [ "$RC" = 0 ] && [ "$(first)" = "CODEX_STATUS: ok" ] && [ "$(val CODEX_FINDINGS)" = 2 ] \
+       && grep -q '^findings: 2$' "$T/merged.md" && grep -q '^batches: 3$' "$T/merged.md" \
+       && [ "$(grep -c '^## 第 [0-9] 批' "$T/merged.md")" = 3 ] && [ "$(grep -c '^---$' "$T/merged.md")" = 2 ] \
+       && grep -q 'web/a/x.ts web/b/y.ts' "$T/args-2" && grep -q '^paths: 2$' "$BD/batch-2.md" \
+       && [ "$(printf '%s\n' "$OUT_TXT2" | grep -c 'DONE=yes$')" = 3 ]; then
+        pass C17
+    else
+        fail C17 "rc=$RC out=$OUT_TXT plan2=$OUT_TXT2"
+    fi
+else
+    fail C17 "split rc=$RC out=$OUT_TXT"
+fi
 
 echo ""
 echo "run_codex_review_test: failed=$failed"

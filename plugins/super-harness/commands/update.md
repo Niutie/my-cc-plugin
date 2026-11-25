@@ -250,6 +250,8 @@ echo "GITIGNORE_EXIT=$?"
      首次 /super-harness:run-inline 或 /super-harness:run 启动时会自动迁移，也可先手动：
        python3 .claude/harness/scripts/sprint-status.py migrate-retro-items
      yaml 模板新增 retro_gate（warn | block，默认 warn），需要硬拦截时手工加上
+  ⑥ yaml 模板新增 codex_skip_gate（warn | block，默认 warn）：epic retro 之前还有没补跑的
+     codex-skipped marker 时，block 会先跑 codex-catchup，需要时手工加上
 ```
 
 把 TaskCreate 任务标 `completed`，退出码 0。

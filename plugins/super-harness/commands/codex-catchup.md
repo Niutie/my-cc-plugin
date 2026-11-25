@@ -1,6 +1,6 @@
 ---
 description: 补跑 /super-harness:run-inline 或 /super-harness:run 时因 codex-in-cc 不可用（未装 / 配额耗尽 / 未登录 / build 内 codex 层超时）被跳过的 codex review + fix。扫描 *.codex-skipped.json marker → 重跑 codex 对抗式 review + dev fix → 归档 marker。
-argument-hint: '[--story <KEY> | --all] [--dry-run]'
+argument-hint: '[--story <KEY> | --epic <N> | --all] [--split <n>] [--dry-run]'
 allowed-tools: Bash, Read, Edit, Write, Task, AskUserQuestion
 ---
 
@@ -41,7 +41,9 @@ allowed-tools: Bash, Read, Edit, Write, Task, AskUserQuestion
 | flag | 说明 |
 |---|---|
 | `--story <KEY>` | 仅 catchup 一条 story（必须有对应 marker；否则告知 + halt） |
-| `--all` | catchup 所有 marker（默认；与 `--story` 互斥） |
+| `--epic <N>` | 只 catchup epic N 的 marker（key 以 `<N>-` 开头）。pipeline.md 阶段 ⑥ 的「codex 补跑门」和「连续两条被跳过」用的就是它；没有这个 epic 的 marker → 告知「没有需要补跑的」后结束，不 halt |
+| `--all` | catchup 所有 marker（默认；与 `--story`、`--epic` 互斥） |
+| `--split <n>` | 按路径分批审：本 story 的改动按顶层目录分组，每批最多 n 个文件，每批单独跑一次 codex，最后合成一份 `<KEY>.codex-review.md`（§4.3 (c)）。单次跑不完的大 diff 用它，每批时间短，碰上 codex 重连卡住时只丢一批 |
 | `--dry-run` | 仅扫描 + 列清单，不真跑 catchup |
 
 无参时默认 `--all`。
@@ -86,6 +88,8 @@ markers=( _bmad-output/implementation-artifacts/*.codex-skipped.json )
 
 `--story <KEY>` 模式：仅保留 KEY 匹配的 marker；找不到 → halt 告知。
 
+`--epic <N>` 模式：仅保留 KEY 以 `<N>-` 开头的 marker（`python3 .claude/harness/scripts/harness-state.py --codex-skipped --epic <N>` 列出的就是这些）；一个都没有 → 告知后结束。
+
 `--dry-run` 模式：列清单 + 退出，不真跑：
 
 ```
@@ -100,7 +104,7 @@ markers=( _bmad-output/implementation-artifacts/*.codex-skipped.json )
 用 `TaskCreate` 建一个总任务 `Codex Catchup: N stories`。每条 story 内部循环：
 
 ### 4.1 读 marker
-读 `<KEY>.codex-skipped.json` 拿 reason / skipped_at / stage2_base_sha 等上下文。
+读 `<KEY>.codex-skipped.json` 拿 reason / skipped_at / stage2_base_sha 等上下文。marker 有 `partial_file`，或 `.git/super-harness/codex-partial/` 下有 `<KEY>-*.md`，是之前超时或卡住的 codex 留下的中间结果，在 §5 的完成报告里列出路径，不用另做处理。
 
 ### 4.2 验证前置
 - story spec 存在：`python3 .claude/harness/scripts/harness-state.py <KEY> --story-md` 指向的文件
@@ -198,11 +202,49 @@ echo "HEAD_NOW=$HEAD_NOW"
   - `CODEX_STATUS: ok`（退出码 0）→ 记下 `CODEX_FINDINGS=`，进 §4.4。验收：`REPORT_FILE=` 存在、含
     `base: <STAGE2_BASE>` 行、`head:` 等于实际 diff 终点（锚定成功 = `<STAGE3_HEAD>`；降级 = `<HEAD_NOW>`
     且有 `window: degraded` 行）。
-  - `CODEX_STATUS: quota` / `auth` / `unavailable` / `timeout`（退出码 2），或 Bash 被工具超时打断、
-    没有 `CODEX_STATUS:` 行 → halt + §6 模板，故障 reason 填 `CODEX_REASON=`（超时打断填 `timeout`）。
+  - `CODEX_STATUS: timeout`（`CODEX_REASON=timeout` 或 `stalled`），或 Bash 被工具超时打断、没有
+    `CODEX_STATUS:` 行 → 先按 `pipeline.md §1 B2.2`「超时先重试一次」重跑一次：同样的参数（包括 `--cwd` /
+    `--window-degraded`）加 `--timeout 1500 --detach`，再反复 `--wait-job <CODEX_JOB>` 直到不是 `running`。
+    重试后仍是 `timeout` → halt + §6 模板。
+  - `CODEX_STATUS: quota` / `auth` / `unavailable`（退出码 2）→ halt + §6 模板，不重试。
+  - halt 时故障 reason 填 `CODEX_REASON=`（超时打断填 `timeout`），输出里有 `PARTIAL_SAVED=` 的把路径写进
+    §6 模板：codex 已经看到的东西存在 `.git/super-harness/codex-partial/` 下，下次补跑或人工核对时用。
     保留原 marker，不归档。脚本失败时不写 `<KEY>.codex-review.md`；万一工作区里有一个未入库的，按
-    `pipeline.md §1 B2.1 c)` 的命令删掉。
+    `pipeline.md §1 B2.1 c)` 的命令删掉。没带 `--split` 而超时的，§6 模板的建议里写上 `--split 20`。
   - `CODEX_STATUS: error`（退出码 1）→ halt，贴脚本完整输出，marker 同样保留。
+
+**(c) 分批审（`--split <n>`）**：不跑 (b) 的整窗 review，改成按路径分批。(a) 的窗口锚定照做，
+临时 worktree 的收尾也照做（所有批次跑完、合成报告之后再 remove）。
+
+```bash
+bash .claude/harness/scripts/run_codex_review.sh --split-plan <n> --key "<KEY>" --base "<STAGE2_BASE>" [--cwd "<CATCHUP_WT>"]
+```
+
+输出 `BATCH_DIR=`（在 `.git/super-harness/codex-catchup/<KEY>/`，不在工作区里）、`BATCH_COUNT=`，然后每批一行
+`BATCH=<i> FILES=<数> PATHS_FILE=<文件> OUT=<报告> DONE=yes|no`。分组规则：按顶层目录分组，几个小组拼成一批，
+一个目录超过 n 个文件就单独切成几批。`DONE=yes` 的批次是上一次 catchup 中断前已经跑完的，不重跑（窗口和 n 都
+没变才算；变了脚本会清掉旧批次）。
+
+对每个 `DONE=no` 的批次，按 (b) 的方式跑，多两个参数：
+
+```bash
+bash .claude/harness/scripts/run_codex_review.sh --key "<KEY>" --base "<STAGE2_BASE>" --spec "<spec 路径>" \
+    --paths-file "<PATHS_FILE>" --out "<OUT>" [--cwd "<CATCHUP_WT>"]
+```
+
+codex 的提示里会写明只审这批路径。每批的结果按 (b) 的规则分支（`timeout` 同样先重试一次）。某一批最终失败 → halt +
+§6 模板，故障 stage 写「3（第 i 批 / 共 N 批）」，已经跑完的批次留在 `BATCH_DIR` 里，下次 catchup 从没跑完的那批
+接着跑。全部批次都 ok 之后合成报告：
+
+```bash
+bash .claude/harness/scripts/run_codex_review.sh --merge-batches --key "<KEY>" --base "<STAGE2_BASE>" \
+    [--cwd "<CATCHUP_WT>"] [--window-degraded]
+```
+
+它把各批的 codex 输出按批次拼成 `_bmad-output/implementation-artifacts/<KEY>.codex-review.md`（frontmatter 多一行
+`batches: <N>`，`findings:` 是各批之和），输出和一次成功的 review 一样（`CODEX_STATUS: ok`、`CODEX_FINDINGS=`、
+`REPORT_FILE=`），按 (b) 的 `ok` 分支验收后进 §4.4。合成的报告里同一个问题可能在两批里各报一次，§4.5 的修复
+agent 按「同一个问题」处理：一条写 fixed，另一条写 `wontfix: 与 F-<n> 是同一个问题`。
 
 ### 4.4 commit stage 3
 `python3 .claude/harness/scripts/harness-commit.py 3 <KEY>`，按 §−1.d 退出码处理。
@@ -218,7 +260,9 @@ echo "HEAD_NOW=$HEAD_NOW"
 - `CODEX_FINDINGS=0`（codex 报告 `No material findings.`）→ 不 spawn，按 `pipeline.md §1 B2.3` 的 0 条分支
   在 spec 末尾写那条 `- [none]` 处理记录，直接验收
 - 否则 spawn fresh general-purpose subagent，prompt = `harness-state.py <KEY> --resume-prompt --stage 4`
-  输出 + pipeline.md §1 B2.3 同款指令 + `harness-prompt-suffix.py 4 --file` 的输出，等返回
+  输出 + pipeline.md §1 B2.3 同款指令 + `harness-prompt-suffix.py 4 --file` 的输出（`description: "Dev fix codex findings <KEY>"`）。
+  子 agent 在后台运行，等它的完成通知：正文最后一行是 `SUPERH_RESULT: <KEY> codex-fix ...` 才算结束，
+  没有这一行的是中途通知，继续等，不要重派（`pipeline.md` §−1 (a)）
 - 按 `pipeline.md §1 B2.3` 的"验收"核对（`harness-state.py <KEY>` 的 `codex_handling_rows` /
   `codex_handling_none` 对 `codex_findings`）
 - 注意：若 §4.3 走了降级口径（`CATCHUP_WT_ACTIVE=0` 且窗口未锚定成功），review 报告可能混入
@@ -274,7 +318,8 @@ stage 4 的 expected 产物清单已含 `<KEY>.codex-skipped.json`（删除态�
 │                                                                  │
 │   故障 story  : <KEY>                                            │
 │   故障 stage  : 3 / 4                                            │
-│   故障 reason : quota_exhausted / auth_failed / timeout / ...    │
+│   故障 reason : quota_exhausted / auth_failed / timeout / stalled │
+│   中间结果    : <PARTIAL_SAVED 路径，没有就省略这一行>          │
 │                                                                  │
 │ 已 resolve 的 N 条 marker 已归档（不会重跑）。                   │
 │ 失败的 <KEY> marker 保持原样。                                   │

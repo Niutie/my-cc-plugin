@@ -15,6 +15,8 @@
 #   S2 — build-sync re-run is idempotent: nothing new → STATUS=skip + SUGGEST_TAG
 #   S3 — build-sync imports an item a codex FU declares
 #        `covers: frontmatter deferred #n` for as superseded (issue #28)
+#   S4 — build-sync --commit --tag (issue #45): a failed commit leaves no done
+#        tag; the tag goes on the sync commit; an early tag is moved onto it
 #   H1 — harness-state next_action_code walks not-started → build →
 #        build-verify → sync / codex / followup → tag-only, plus --story-md
 #        and --in-flight
@@ -28,6 +30,10 @@
 #        REMEDIATION lines; installed layout + fake uv → STATUS=ok
 #   G1 — pre-commit gate ① trigger regex covers spec-<N>-<M>-*.md for any epic
 #        and skips sidecars
+#   K44a — codex layer skipped in build → harness-state routes to followup (issue #44)
+#   K44b — harness-state --codex-skipped: markers, CONSECUTIVE=, GATE= (codex_skip_gate)
+#   K46a — stage 4 halts on codex severities graded lower in the handling rows (issue #46)
+#   K46b — build suffix: read the callee, false needs callee file:line, no pinning tests
 #
 # Scripts are deployed into each tmp repo's .claude/harness/scripts/ (the
 # init layout — sprint-status.py resolves the yaml relative to its own
@@ -731,6 +737,136 @@ if [ "$r_unset" = 0 ] && [ "$r_warn" = 0 ] && [ "$r_block" = 1 ]; then
     pass "C4 retro_gate warn/block"
 else
     fail "C4" "unset=$r_unset warn=$r_warn block=$r_block"
+fi
+
+# ============================================================================
+# S4 — build-sync --commit --tag (issue #45): the done tag only on a commit that
+#      exists; a failed commit leaves no tag; an early tag is moved onto the sync
+# ============================================================================
+dir="$(seed_repo)"
+hooks="$(mktemp -d -t hooks.XXXXXX)"
+printf '#!/bin/sh\necho "wrapper crashed" >&2\nexit 1\n' > "$hooks/pre-commit"; chmod +x "$hooks/pre-commit"
+(
+    cd "$dir"
+    echo 'print(2)' > src/a.py
+    write_spec "$dir" done 'deferred: []' ''
+    git add -A; git commit -q -m "feat: foo"
+    git tag harness/9-1-foo/done      # tagged before the sync was committed
+)
+early="$(cd "$dir" && git rev-parse HEAD)"
+s4=""
+ex=0; out="$(cd "$dir" && python3 "$HC" build-sync 9-1-foo --tag 2>&1)" || ex=$?
+[ "$ex" = 1 ] && printf '%s' "$out" | grep -q -- '--tag 要和 --commit 一起用' || s4="$s4 a(exit=$ex $out)"
+ex=0; out="$(cd "$dir" && git config core.hooksPath "$hooks" && python3 "$HC" build-sync 9-1-foo --commit --tag 2>&1)" || ex=$?
+(cd "$dir" && git config --unset core.hooksPath)
+{ [ "$ex" = 1 ] && printf '%s' "$out" | grep -qx 'TAG=not-created' && printf '%s' "$out" | grep -qx 'COMMIT_OUTPUT=wrapper crashed' \
+  && [ "$(cd "$dir" && git rev-parse harness/9-1-foo/done)" = "$early" ] \
+  && (cd "$dir" && git diff --cached --name-only | grep -qx "$ART/sprint-status.yaml"); } || s4="$s4 b(exit=$ex $out)"
+ex=0; out="$(cd "$dir" && python3 "$HC" build-sync 9-1-foo --commit --tag 2>&1)" || ex=$?
+head="$(cd "$dir" && git rev-parse HEAD)"
+{ [ "$ex" = 0 ] && printf '%s' "$out" | grep -qx "COMMITTED=$head" \
+  && printf '%s' "$out" | grep -qx "TAG_MOVED=harness/9-1-foo/done $early → $head" \
+  && ! printf '%s' "$out" | grep -q '^SUGGEST_TAG=' \
+  && [ "$(cd "$dir" && git log -1 --format=%s)" = "story(9-1-foo): sync sprint status & deferred ledger" ] \
+  && [ -z "$(cd "$dir" && git status --porcelain)" ]; } || s4="$s4 c(exit=$ex $out)"
+ex=0; out="$(cd "$dir" && python3 "$HC" build-sync 9-1-foo --commit --tag 2>&1)" || ex=$?
+{ [ "$ex" = 2 ] && printf '%s' "$out" | grep -qx 'STATUS=skip' && printf '%s' "$out" | grep -qx "TAGGED=harness/9-1-foo/done $head"; } \
+  || s4="$s4 d(exit=$ex $out)"
+(cd "$dir" && git tag -f harness/9-1-foo/done "$early" >/dev/null)
+ex=0; out="$(cd "$dir" && python3 "$HC" build-sync 9-1-foo --commit --tag 2>&1)" || ex=$?
+{ [ "$ex" = 2 ] && printf '%s' "$out" | grep -qx "TAG_MOVED=harness/9-1-foo/done $early → $head"; } || s4="$s4 e(exit=$ex $out)"
+# the story status as of a commit, single-line and block entries
+st="$(cd "$dir" && python3 - <<'PY'
+import importlib.util, sys
+sys.path.insert(0, ".claude/harness/scripts")
+spec = importlib.util.spec_from_file_location("hc", ".claude/harness/scripts/harness-commit.py")
+hc = importlib.util.module_from_spec(spec); spec.loader.exec_module(hc)
+print(hc._story_status_in("development_status:\n  9-1-foo: done\n", "9-1-foo"),
+      hc._story_status_in("development_status:\n  9-1-foo:\n    depends_on: []\n    status: review\n", "9-1-foo"),
+      hc._story_status_in("development_status:\n  9-1-foobar: done\n", "9-1-foo"))
+PY
+)"
+[ "$st" = "done review None" ] || s4="$s4 f($st)"
+rm -rf "$dir" "$hooks"
+if [ -z "$s4" ]; then
+    pass "S4 build-sync --commit --tag"
+else
+    fail "S4" "$s4"
+fi
+
+# ============================================================================
+# K44a — codex layer skipped inside bmad-build-auto → B3 is mandatory even
+#        with followup_review_recommended: false (issue #44)
+# ============================================================================
+dir="$(seed_repo)"
+mkdir -p "$dir/_bmad/custom"
+printf '[[workflow.review_layers]]\nid = "codex-cross-model"\nname = "Codex"\ninstruction = "run codex"\n' > "$dir/_bmad/custom/bmad-build-auto.toml"
+(cd "$dir" && write_spec "$dir" done '' '- codex-cross-model: SKIPPED — timed out after 580s' \
+   && echo y >> src/a.py && git add -A && git commit -q -m feat && git tag harness/9-1-foo/built)
+c1="$(code_of "$dir" 9-1-foo)"
+j1="$(cd "$dir" && python3 "$HS" 9-1-foo 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["codex_skip_followup"], "codex-standin-review.md" in d["next_action"])')"
+(cd "$dir" && git tag harness/9-1-foo/followup)
+c2="$(code_of "$dir" 9-1-foo)"
+rm -rf "$dir"
+if [ "$c1" = followup ] && [ "$j1" = "True True" ] && [ "$c2" = sync ]; then
+    pass "K44a codex layer skipped → followup (stand-in reviewer named), then sync"
+else
+    fail "K44a" "before=$c1 json=[$j1] after=$c2"
+fi
+
+# ============================================================================
+# K44b — harness-state --codex-skipped: unresolved markers of an epic, two
+#        neighbours both skipped → CONSECUTIVE, codex_skip_gate → GATE
+# ============================================================================
+dir="$(seed_repo)"
+(cd "$dir" && python3 "$SS" set 9-1-foo done >/dev/null 2>&1 && python3 "$SS" set 9-2-bar done >/dev/null 2>&1)
+printf '{"key":"9-1-foo","reason":"timeout","skipped_at":"2026-11-20T10:10:00Z"}\n' > "$dir/$ART/9-1-foo.codex-skipped.json"
+out1="$(cd "$dir" && python3 "$HS" --codex-skipped --epic 9 2>&1)"
+printf '{"key":"9-2-bar","reason":"stalled","skipped_at":"2026-11-20T16:17:00Z"}\n' > "$dir/$ART/9-2-bar.codex-skipped.json"
+printf '{"key":"8-1-old","reason":"timeout"}\n' > "$dir/$ART/8-1-old.codex-skipped.resolved.json"
+printf "codex_skip_gate: 'block'\n" >> "$dir/.claude/harness/harness-project-config.yaml"
+out2="$(cd "$dir" && python3 "$HS" --codex-skipped --epic 9 2>&1)"
+out3="$(cd "$dir" && python3 "$HS" --codex-skipped 2>&1)"
+rm -rf "$dir"
+if printf '%s\n' "$out1" | grep -qx 'CODEX_SKIPPED=9-1-foo reason=timeout skipped_at=2026-11-20T10:10:00Z' \
+   && printf '%s\n' "$out1" | grep -qx 'CONSECUTIVE=none' && printf '%s\n' "$out1" | grep -qx 'GATE=warn' \
+   && printf '%s\n' "$out2" | grep -qx 'CODEX_SKIPPED_COUNT=2' && printf '%s\n' "$out2" | grep -qx 'CONSECUTIVE=9-1-foo,9-2-bar' \
+   && printf '%s\n' "$out2" | grep -qx 'GATE=block' && printf '%s\n' "$out3" | grep -qx 'CODEX_SKIPPED_COUNT=2' \
+   && ! printf '%s\n' "$out3" | grep -q '8-1-old' && ! printf '%s\n' "$out3" | grep -q '^CONSECUTIVE='; then
+    pass "K44b --codex-skipped lists, CONSECUTIVE, GATE"
+else
+    fail "K44b" "one=[$out1] two=[$out2] all=[$out3]"
+fi
+
+# ============================================================================
+# K46a — stage 4 halts when the handling rows grade codex findings lower than
+#        codex did (issue #46); the same grades pass
+# ============================================================================
+k46_case() {  # $1 = row severity for the high finding; echoes "<rc> <lowered line?>"
+    local d out rc; d="$(seed_repo)"
+    (cd "$d" && write_spec "$d" done '' '' && echo y >> src/a.py && git add -A && git commit -q -m feat && git tag harness/9-1-foo/built)
+    printf -- '---\nstory: 9-1-foo\nbase: x\n---\n\n# Codex Adversarial Review\n\nTarget: t\nVerdict: needs-attention\n\nx\n\nFindings:\n- [high] org scope missing (web/a.ts:1)\n  body\n- [medium] stale snapshot write-back (web/b.ts:2)\n  body\n' > "$d/$ART/9-1-foo.codex-review.md"
+    hc_commit "$d" 3 >/dev/null || { echo "commit3-failed"; rm -rf "$d"; return; }
+    echo z >> "$d/src/a.py"
+    printf '\n### Codex Review Handling (Stage 3)\n\n- [F-1 %s] org scope missing — deferred: FU-9.1.A\n- [F-2 medium] stale snapshot — fixed: 改了 src/a.py\n' "$1" >> "$d/$ART/spec-9-1-foo.md"
+    rc=0; out="$(cd "$d" && python3 "$HC" 4 9-1-foo 2>&1)" || rc=$?
+    echo "$rc $(printf '%s\n' "$out" | grep -c '^HANDLING_SEVERITY_LOWERED=') $(printf '%s\n' "$out" | sed -n 's/^CODEX_SEVERITIES=//p')"
+    rm -rf "$d"
+}
+r_low="$(k46_case medium)"; r_same="$(k46_case high)"
+if [ "$r_low" = "1 1 F-1 high, F-2 medium" ] && [ "${r_same%% *}" = 0 ] && [ "$(echo "$r_same" | cut -d' ' -f2)" = 0 ]; then
+    pass "K46a stage 4 refuses lowered codex severities"
+else
+    fail "K46a" "lowered=[$r_low] same=[$r_same]"
+fi
+
+# K46b — build suffix: callee implementation, false needs callee file:line, no pinning tests
+b="$(python3 "$SUF" build 2>/dev/null)"
+if printf '%s' "$b" | grep -q '找到被调用接口的实现读一遍' && printf '%s' "$b" | grep -q '就判 `maybe-false`' \
+   && printf '%s' "$b" | grep -q '不要为它补测试用例去钉住当前的实现形状'; then
+    pass "K46b build suffix carries the cross-module review rules"
+else
+    fail "K46b" "build suffix lacks the issue #46 block"
 fi
 
 echo ""

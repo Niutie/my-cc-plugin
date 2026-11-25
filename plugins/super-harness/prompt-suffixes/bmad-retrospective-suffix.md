@@ -44,6 +44,19 @@ bash .claude/harness/scripts/run_retro_self_audit.sh <prev_epic_num>
 
 ---
 
+## 并行运行的合流记录（super-harness:run）
+
+用 `/super-harness:run` 并行跑的 epic，调度者在 retro 之前生成一份合流记录：
+`$(git rev-parse --git-common-dir)/super-harness/epic-verify/epic-<EPIC>.md`。调度者也会把路径附在 retro 的 prompt 里。文件存在时，Phase 1 Gather 时读它：
+
+- 「结果」不是通过（`epic_verify_command` 没通过、超时、没跑完）：失败的测试和可能相关的 story 写进 retro 的发现。
+- 表里「worker 回报的验证」是「没跑完」、合流验证又不是 `passed` 的 story：这些测试从没在合并后的代码上跑过，写进发现。
+- 表里有「rebase 时内容变了的提交」的 story：冲突解决并进了这些提交，在 spec 末尾的提交对应表里标着「变了」。retro 用 `git range-diff <旧>~1..<旧> <新>~1..<新>` 看改了什么，改了行为的写进发现。
+
+文件不存在（inline 模式，或者调度者没有生成）时跳过这一节。
+
+---
+
 ## §2 cross-reference 表格使用约定
 
 脚本输出的 status 自动判定取 `done / pending / unknown`，复核后可改成 `partial`：

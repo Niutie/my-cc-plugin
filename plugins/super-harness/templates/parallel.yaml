@@ -66,13 +66,49 @@ prepare_timeout_sec: 600
 # integrate 把 lane rebase 到 sprint 分支最新提交、build-verify 通过之后，在 lane
 # worktree 里跑一次，这时 lane 的代码和合流后的 sprint 分支一模一样。失败时这一路
 # 记为 held，sprint 分支不动；在 lane worktree 里修好并 commit，再重跑 integrate。
-# 没有被 rebase 的 lane 不跑（代码没变，B1 已经验过）。留空 = 不验证。
+# 什么时候跑由 verify_when 决定（见下）。留空 = 不验证。
 # 环境变量同 prepare_command。lane 用 link_paths 软链了依赖目录时，命令里别写会改动它的步骤。
 # 超时算作验证失败，处理方式同上，命令起的整个进程组都会被结束。
 verify_command: ''
 verify_timeout_sec: 1800
 # verify_command 超时后自动重跑几次（偶发挂住的测试）。命令自己失败（exit 非 0）不重跑。
 verify_timeout_retries: 1
+# 合流时哪些 lane 跑 verify_command（issue #45）：
+#   rebased（默认）：被 rebase 过的才跑，没 rebase 的 lane 树没变，按 B1 验过算
+#   always：每一路都跑
+# 不论哪种，下面两种 lane 都会跑：worker 回报时带了 --verify incomplete（B1 的测试没跑完，
+# 例如磁盘不够、编译目录中途被挪走），integrate_hook_command 改动了 lane。
+# worker 说没跑完、又没配 verify_command 时，integrate 输出 WARN，看板一直标着这一路，直到 epic retro。
+verify_when: rebased
+
+# epic 验证（issue #45）：一个 epic 的最后一路收口之后、retro 之前，在主 worktree（sprint 分支）
+# 跑一次（sh -c），例如全量测试。tick 给出 next_action=epic-verify，调度者在后台执行
+# superh.py epic-verify <N>。结果和这个 epic 各路的合流记录写进
+# .git/super-harness/epic-verify/epic-<N>.md，retro 会读它。失败不停止运行，只在看板和这个文件里体现。
+# 环境变量：SUPERH_EPIC、SUPERH_EPIC_KEYS（这个 epic 的 lane，每行一个）、SUPERH_SPRINT_HEAD、
+# SUPERH_MAIN_ROOT。配了 build_slots 时它也拿一个编译令牌。留空 = 不跑。
+epic_verify_command: ''
+epic_verify_timeout_sec: 3600
+
+# rebase 时内容变了的提交（issue #45）。合流冲突在 rebase 停下的地方解决，改动会并进被改写的 story
+# 提交。integrate 在 rebase 之后逐对比较新旧提交的改动行（账本文件和 submodules 里的子模块指针不算），
+# 内容变了的输出 REBASE_CHANGED_COMMIT=，在 spec 末尾的提交对应表里标「变了」。
+# rebase_commit_check_command：对每个内容变了的提交，在临时的 detached worktree（检出那个提交）里执行
+# 一次（sh -c），例如只做语法检查。临时 worktree 里没有未入库的文件（.claude/harness 等）和子模块检出。
+# 环境变量：SUPERH_COMMIT、SUPERH_OLD_COMMIT（rebase 前的提交）、SUPERH_COMMIT_FILES（这个提交改的文件，
+# 每行一个）、SUPERH_CHECK_WORKTREE、SUPERH_KEY / SUPERH_WORKTREE / SUPERH_MAIN_ROOT。
+# 失败时这一路记为 held（rebase_check），sprint 分支不动。超时用 hook_timeout_sec。留空 = 只记录不检查。
+rebase_commit_check_command: ''
+
+# 合流钩子（issue #45），每次合流都在 lane worktree 里执行（sh -c）：rebase 之后（没 rebase 的 lane
+# 也执行）、build-verify 和 verify_command 之前。用来做每一路合流时都要做的事，例如把文档里的临时编号
+# （IM-16.2-a）换成按 sprint 分支往下排的终号。命令要能重复执行：合流被挂起后重跑，它会再执行一次。
+# 有改动时作为 lane 上的一个提交 chore(<KEY>): integrate hook（命令自己提交也行）。
+# 环境变量：SUPERH_SPRINT_HEAD（sprint 分支 head）、SUPERH_LANE_BASE（本路提交在 sprint 分支上的起点，
+# git diff $SUPERH_LANE_BASE HEAD 就是本路的改动）、SUPERH_PREPARE_BASE（开 lane 时的 sprint 提交）、
+# SUPERH_REBASED（1 / 0）、SUPERH_SPRINT_BRANCH、SUPERH_BRANCH、SUPERH_KEY / SUPERH_WORKTREE / SUPERH_MAIN_ROOT。
+# 失败时这一路记为 held（hook），lane 退回执行前，sprint 分支不动。超时用 hook_timeout_sec。
+integrate_hook_command: ''
 
 # 前置环境（数据库、集成环境等），worker 启动前和 verify_command 之前检查（sh -c，在主 worktree 里执行）。
 # env_check_command 退出码 0 = 就绪；不就绪时执行一次 env_up_command 再检查，还不行这一路记为 held。
@@ -170,11 +206,23 @@ sequence_renumber_command: ''
 #      SUPERH_SUBMODULE_COMMIT / SUPERH_SUBMODULE_OLD / SUPERH_MANIFEST，在 lane worktree 里执行）
 #   3. lane 在子模块里的分支只快进到合并结果；rebase 结束后执行 submodule_check_command（例如清单校验），
 #      失败时这一路记为 held
-#   4. ff 进 sprint 分支后，子模块主线只快进（不 force、不推远端），主 worktree 执行 git submodule update
-# cleanup 时删掉这一路留在子模块里、已经并入主线的分支。之前留下的：superh.py submodule-branches [--prune]。
+#   4. ff 进 sprint 分支后，子模块主线只快进（不 force），配了 push 时再推到那个 remote；
+#      主 worktree 执行 git submodule update。update、快进、推送失败都只告警，记在这一路上，
+#      tick 的 attention 和看板会列出来（issue #40）
+# prepare 开 lane 时，这里列出的子模块从主 worktree 的子模块仓库克隆（不按 .gitmodules 的 url），
+# 合流生成的提交只在主 worktree 里也取得到；lane 在子模块里检出本路分支 <branch_prefix><story key>（issue #41）。
+# worker 只提交到本路分支，不前移、不推送主线。run-inline 模式没有 integrate，由主 agent 在 B4 之后
+# 执行 superh.py submodule-advance 前移（pipeline.md B4）。
+# sequences 的 glob 落在这里列出的子模块里时，撞号的顺延在 lane 的子模块里提交，再更新父仓库指针。
+# cleanup 时删掉这一路留在子模块里、已经并入主线的分支。之前留下的：superh.py submodule-branches [--prune]；
+# 子模块 remote 上的分支也会列出，删它们要加 --prune --remote。
 # 主 worktree 里检出的子模块，指针变了都会 submodule update，不需要在这里列出。
+# 子模块的 url 是本机路径时，脚本只给自己的 submodule 命令加 -c protocol.file.allow=always，不改 git 配置。
+# 写法：子模块路径 → 主线分支；或者 {branch: 主线, push: 合流后推主线的 remote, branch_prefix: lane 分支前缀}。
+# branch_prefix 留空时用上面的 branch_prefix。push 留空时不推远端。
 # submodules:
 #   vendor/upstream: main
+#   upstream/uag: {branch: uag-duo/main, push: origin, branch_prefix: 'uag-duo/story-'}
 # submodule_manifests:
 #   vendor/upstream: [compat/upstream-commits.yaml]
 submodule_manifest_command: ''

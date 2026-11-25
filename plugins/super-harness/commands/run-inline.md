@@ -10,6 +10,8 @@ allowed-tools: Bash, Read, Edit, Write, Agent, Task, AskUserQuestion
 
 **先 Read `.claude/harness/pipeline.md`**。单条 story 的每一步（B0 到 B4、⑥、⑥.5、verdict 门）、行为契约、halt 规则都写在那里，你按其中「inline 模式」的做法执行。本文件只管启动、选 story 和主循环。
 
+子 agent 一律在后台运行（传了 `run_in_background: false` 也一样）。派出之后可以结束本轮，完成通知会唤醒你。只有正文最后一行是结束标记 `SUPERH_RESULT: <对象> <阶段> <ok|blocked|failed>`、并且该阶段验收通过的通知才算这一步做完（P§−1 (a)）。没有标记的是中途通知，继续等，不要重派；不是你直接派出的子 agent 的通知，按 P§−1 (a) 转给派它的子 agent。
+
 引用约定：带 `P` 前缀的章节（`P§−1`、`P§0.A.0`、`P§0.B`、`P§1 B1`、`P§3`）指 pipeline.md，不带前缀的指本文件。
 
 > **流水线背景（BMad 6.11+）**：BMad 6.11 把 `bmad-create-story` / `bmad-dev-story` 合并成 `bmad-build` / `bmad-build-auto`，6.12 默认不再安装旧 skill。现在每条 story 的「规划 → 实现 → 多层对抗 review → commit」由**一次** `bmad-build-auto` 跑完（P§1 B1），harness 负责它前后的事：事前清 retro 阻塞、注入 deferred 待办，事后审计 commit 区间、补外部 codex（项目没把 codex 挂进 build 时）、按需追加一轮 follow-up review、同步 sprint-status 与 deferred ledger，然后做 epic retro 和 retro 残余处理。测试由 bmad-build-auto 在实现阶段跑，流水线没有单独的测试阶段（P§1「测试由谁负责」）。旧流水线启动、尚未完成的 story 见 P§1.L。
@@ -115,8 +117,9 @@ loop:
     if 无 backlog: break      # all 模式先做下面的「all 模式收尾检查」，再报完成
 
   if next_key 属于一个新 epic（与上一条不同）: 重跑 P§0.A.0（新 epic 起跑前清 retro dev 阻塞）
-  跑 P§1 的 B0…B4
-  跑 ⑥ / ⑥.5（仅当它是该 epic 最后一条且 retro 未 done）
+  elif retro_gate 是 block: 重跑 P§0.A.0 的「检测」，有未兑现的 dev 项就走兑现循环（gate 可能在 epic 中途被改成 block，issue #39）
+  跑 P§1 的 B0…B4（B4 末尾：同一 epic 连续两条 codex 被跳过时先跑 codex-catchup）
+  跑 ⑥ / ⑥.5（仅当它是该 epic 最后一条且 retro 未 done；⑥ 开头先过 codex 补跑门）
   if RETRO_VERDICT == "rejected" and EPIC_WONT_DO == "none" and EPIC_PARKED == "none" and LOOP_SCOPE == "all": halt（见 P§1「verdict 门」）
   回报一行进度（"M/N 完成 (LOOP_SCOPE=<value>)"）
 goto loop
@@ -127,6 +130,8 @@ report "🎉 完成 (LOOP_SCOPE=<value>, target=<key 或 epic 或 —>)"
 ```
 
 每次回到循环顶部都重新检查 LOOP_SCOPE。
+
+**子模块主线**（issue #41）：inline 模式没有 integrate，`parallel.yaml` 配了 `submodules` 时，子模块主线由你在每条 story 的 B4 之后用 `superh.py submodule-advance` 前移，步骤写在 P§1 B4 末尾。子 agent 拿到的后缀写明了这一点，follow-up review 不会把这一步当成违反「不前移主线」。B2.3 codex 修复改了子模块里的文件时，`harness-commit.py 4` 会输出 `SUBMODULE_DIRTY=<路径>` 并 halt：让修复 agent 先在子模块里提交，再重跑 stage 4。
 
 **选 story 的顺序和依赖**：`next` / `next-in-epic` 按 sprint-status 文件顺序取第一条 `backlog`，但会跳过声明了依赖、依赖还没满足的 story。依赖来源和 `/super-harness:run` 一样：`parallel.yaml` 的 `deps_overrides`，然后是 sprint-status 顶层的 `story_dependencies`，最后是多行块里的 `depends_on`。`ext-` 开头的项是外部条件（例如 `ext-contract-signoff`），一直算没满足，条件满足后由用户从依赖里删掉。没声明依赖的 story 不受影响，照文件顺序跑。所有 backlog 都在等时退出码 1，stderr 打一行 `waiting=<key>(<没满足的依赖>);...`，这时 halt，把这一行转告用户：要么先完成上游 story，要么删掉已经满足的 `ext-` 条件。`--story <key>` 明确指定的 story 不做这项检查。
 

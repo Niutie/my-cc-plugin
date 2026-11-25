@@ -66,14 +66,14 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-  state "blocked · failed · quota · crashed · disk_full · reclaimed" as trouble
+  state "blocked · failed · quota · crashed · disk_full · reclaimed · rate_limited" as trouble
   [*] --> preparing
   preparing --> prepared: 完成
   preparing --> held: prepare 失败或被打断超过 2 次
   prepared --> working: launch
   working --> ready: report ready
   working --> trouble: worker 出问题
-  trouble --> prepared: retry（crashed 自动一次；disk_full、reclaimed 余量回来后自动最多两次）
+  trouble --> prepared: retry（crashed 自动一次；disk_full、reclaimed 余量回来后自动最多两次；rate_limited 到点后自动；被 retro 闸门拦下的用 regate）
   ready --> integrating: integrate
   integrating --> conflict: 代码冲突
   conflict --> integrating: 子 agent 或你解决后
@@ -183,7 +183,7 @@ python3 .claude/harness/scripts/harness-state.py --in-flight       # 开了头�
 | spec 末尾 | `## Auto Run Result`：做了什么、怎么验证、遗留风险；`### Codex Review Handling (Stage 3)`：每条 codex finding 是修了、不修还是推迟；`### 待用户确认`：bmad-build-auto 自己定下、等你确认的取舍（并行模式自动进收件箱，inline 模式由 `superh.py spec-decisions <KEY>` 导入）；被 rebase 过的还有一张合流前后的提交对应表 |
 | retro 文档和 `retro_action_items` | 行动项、Open questions、Assumptions。`category: dev` 的行动项在下一个 epic 开工前兑现，`grep_pending_dev_retro_items.sh` 列出还没兑现的 |
 
-codex 因为额度、登录或超时被跳过时会留下 `<KEY>.codex-skipped.json`，收尾提醒会列出来，codex 恢复后用 `/super-harness:codex-catchup` 补跑。
+codex 因为额度、登录或超时被跳过时会留下 `<KEY>.codex-skipped.json`，收尾提醒和看板的「需要你处理」都会列出来，codex 恢复后用 `/super-harness:codex-catchup` 补跑（diff 太大、一次跑不完时加 `--split <n>` 分批审）。超时的 codex 会先在后台放宽到 1500 秒重跑一次，仍失败才跳过；跳过之后这条 story 的 follow-up review 必跑，并多加一路对抗 reviewer 补位。epic retro 开跑前会检查这个 epic 有没有没补跑的，`harness-project-config.yaml` 的 `codex_skip_gate: block` 会先补跑再 retro。
 
 ## 让 story 能并行
 
@@ -339,6 +339,7 @@ bash plugins/super-harness/scripts/run_all_tests.sh
 
 | 版本 | 日期 | 要点 |
 |---|---|---|
+| 0.5.6 | 2026-11-25 | #39：`retro_gate: block` 每次派发前都检查，兑现前开的 lane 用 `superh.py regate` 接回来。#40、#41：子模块本机路径 url 不再报 file 传输被拒，lane 从主 worktree 的子模块仓库取提交，`sequences` 能进子模块，`submodules` 可配 `push`、`branch_prefix`，`submodule-branches` 看 remote，run-inline 用 `submodule-advance` 前移主线。#42：子 agent 的完成信号改成结束标记 `SUPERH_RESULT:` 加产物核对。#43：全量测试和镜像构建一次只跑一套，`flaky` 记下同时在跑的命令。#44：codex 超时区分 stalled、保留中间结果、先后台重试一次；跳过后 follow-up 必做并加补位 reviewer，retro 前有 `codex_skip_gate`，catchup 可 `--split`。#45：`verify_when`、`--verify incomplete`、`epic_verify_command`，rebase 改写的提交有记录，`integrate_hook_command`；`build-sync --commit --tag`，postmerge 认出打早的 done tag；限流单独记成 `rate_limited`。#46：内部 review 要读被调用方的实现，判 false 要引用代码行，codex 严重度不许调低。#47：中文路径不再被 git 转义。 |
 | 0.5.5 | 2026-11-16 | #33：`story_dependencies` 里折成多行的流式列表不再丢项，认不出的行直接报错；BMad retro 脚本折的行由 `retro-item-done`、`flatten-deps` 合回一行。合流再次冲突时按 sprint 分支有没有合入改过冲突文件的提交，决定能不能再派子 agent（最多 3 次），输出和看板写明第几次、和哪一路。#34：派发前看可用内存（`mem_min_available_gb`）；内存吃紧时被回收的 worker 记成 `reclaimed`，一次重排一路；编译令牌 `build_slots` 和 `superh.py build-slot`；B1 bad_spec 回环的补丁用 `superh.py keep-patch` 存到 `.git/super-harness/lanes/`。#35：几路共用的递增编号合流时自动顺延（`sequences`）。#36：子模块指针冲突自动合并，ff 之后 `git submodule update`，cleanup 清子模块里的 lane 分支；手工 rebase 过的 lane 按新起点做 ledger 检查。#37：按负载抖动处理的测试用 `superh.py flaky` 留下依据，两路以上看板提示。#38：`/super-harness:run --epic 1-3` 限定范围。详见 changelog。 |
 | 0.5.4 | 2026-11-14 | #31：派发和合流前看磁盘余量（`disk_min_free_gb`、`disk_check_paths`、`disk_cleanup_command`）；磁盘写满单独记成 `disk_full`，余量回来后自动重试，合流验证里的 ENOSPC 不再记成 `hold_kind=verify`；launch / retry 给 spec 留备份，截断的 spec 自动恢复；superh 写文件全部先写临时文件再 rename。retro-fulfill 认 chore spec 的 `cross_story_artifacts:`。#32：init 认 BMad 6.12 的运行目录布局（`prds/prd-<项目>-<日期>/prd.md`、`architecture/<运行目录>/ARCHITECTURE-SPINE.md`、`briefs/<运行目录>/brief.md`），helper JSON 给出实际命中的路径。详见 changelog。 |
 | 0.5.3 | 2026-11-13 | #30：合流 rebase 时 `deferred-work.md` 改为按 FU 合并，lane 给最后一条 FU 加的历史行不会再挂到 sprint 分支新追加的 FU 下面；rebase 后逐条比对 FU，对不上就挂起这一路并列出 FU id。详见 changelog。 |

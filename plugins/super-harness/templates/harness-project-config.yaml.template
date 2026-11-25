@@ -46,6 +46,12 @@ deferred_work_mode: 'strict'
 #   block — 拒绝新 story spec 的 commit，run-inline / run 起跑前先兑现这些项
 retro_gate: 'warn'
 
+# codex 补跑门（pipeline.md 阶段 ⑥、run.md §5）：epic retro 开跑前，这个 epic
+# 还有没补跑的 <KEY>.codex-skipped.json 时
+#   warn  — 默认；列出这些 story，提示跑 /super-harness:codex-catchup，retro 照跑
+#   block — 先跑 codex-catchup 补上，补不上就停下，不跑 retro
+codex_skip_gate: 'warn'
+
 # 挂起状态：sprint-status 里暂时不开发、但要留在板上的 story 用的自定义状态
 # （例如等另一条主线契约定稿的占位 story、等规格补齐的 story）。这些 story
 # 不派发，不挡 epic 屏障，也不挡 epic retro；retro 报告里以 EPIC_PARKED= 单列。

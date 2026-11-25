@@ -63,6 +63,18 @@ Fields (JSON output):
     codex_handling_none       — bool, that section holds the `- [none] ...` row written for a
                                 clean review (pipeline.md §1 B2.3 zero-finding branch)
     built_tag_exists / followup_tag_exists — build pipeline progress tags
+    codex_skip_followup       — bool, codex was skipped for this story (in-build layer skipped, or an
+                                unresolved <KEY>.codex-skipped.json): B3 is mandatory and gets the
+                                adversarial stand-in reviewer (issue #44). The in-build skip alone
+                                also routes next_action_code to "followup".
+
+Codex-skipped mode (issue #44; retro gate, pipeline.md ⑥ / run.md §5):
+    python3 .claude/harness/scripts/harness-state.py --codex-skipped [--epic N]
+    One `CODEX_SKIPPED=<key> reason=<r> skipped_at=<t>` line per unresolved
+    <KEY>.codex-skipped.json (of epic N), then CODEX_SKIPPED_COUNT=,
+    CONSECUTIVE=<k1>,<k2>[;...] (two stories next to each other in the epic's
+    sprint-status order, both skipped; `none` otherwise; only with --epic) and
+    GATE=warn|block (harness-project-config.yaml `codex_skip_gate`, default warn).
 
 Exit code:
     0 — state read successfully (regardless of where in pipeline)
@@ -242,6 +254,12 @@ def compute_state(key, porcelain_result=None):
     marker = f"{ARTIFACTS_DIR}{key}.codex-skipped.json"
     resolved_marker = f"{ARTIFACTS_DIR}{key}.codex-skipped.resolved.json"
     state["codex_skipped_marker"] = os.path.exists(marker) or os.path.exists(resolved_marker)
+    # issue #44: a skipped codex review makes B3 mandatory, with an adversarial
+    # stand-in reviewer (pipeline.md §1 B3). Only the in-build layer skip changes
+    # the routing below: it is read from the spec, so it is known when B3 is
+    # decided and on a resume. A B2 skip's marker is only written at B4 step 0
+    # (after B3) — the pipeline text and `superh.py report` cover that case.
+    state["codex_skip_followup"] = bool(state["codex_layer_skipped"] or os.path.exists(marker))
     state["codex_findings"], state["codex_no_findings"] = codex_review_findings(key)
     state["codex_handling_rows"] = count_codex_handling_rows(key)
     state["codex_handling_malformed"] = len(codex_handling_malformed(key))
@@ -310,7 +328,8 @@ def _build_next_action(state, key, md_path):
     # A B3 that has started and whose spec is not done yet is still in flight,
     # even if the trigger flag (followup_review_recommended) changed meanwhile.
     b3_in_flight = bool(fs) and st not in ("done", None)
-    if (codex_fixed or followup_recommended or b3_in_flight) and not state["followup_tag_exists"]:
+    codex_layer_skipped = state["codex_layer_skipped"]
+    if (codex_fixed or followup_recommended or b3_in_flight or codex_layer_skipped) and not state["followup_tag_exists"]:
         if fs and state["spec_status"] == "done" and state["head_sha"] and state["head_sha"] != fs:
             return "followup-verify", (f"B3 follow-up pass already ran (HEAD moved past harness/{key}/followup-start) — "
                                        f"run `harness-commit.py build-verify {key}`, then tag harness/{key}/followup; do NOT dispatch B3 again")
@@ -319,7 +338,10 @@ def _build_next_action(state, key, md_path):
         if fs:
             return "followup", (f"resume B3: harness/{key}/followup-start exists, spec status {state['spec_status']} — "
                                 "dispatch bmad-build-auto on the spec again (it resumes from its own status); do not re-tag followup-start")
-        return "followup", f"dispatch B3: `git tag harness/{key}/followup-start`, then bmad-build-auto follow-up review pass on the done spec, then build-verify + tag harness/{key}/followup"
+        standin = (" — mandatory: the codex review layer was skipped, add the adversarial stand-in reviewer "
+                   "(.claude/harness/prompts/codex-standin-review.md, pipeline.md §1 B3)") if codex_layer_skipped else ""
+        return "followup", (f"dispatch B3: `git tag harness/{key}/followup-start`, then bmad-build-auto follow-up review pass "
+                            f"on the done spec, then build-verify + tag harness/{key}/followup{standin}")
     return "sync", f"run `harness-commit.py build-sync {key}`, commit, then tag harness/{key}/done"
 
 
@@ -1185,6 +1207,48 @@ def _harness_closed(key, subjects):
             or STAGE_SUBJECTS["stage5_committed"].format(key=key) in subjects)
 
 
+def codex_skipped_markers(epic=None):
+    """Unresolved <KEY>.codex-skipped.json markers (issue #44): [(key, data)],
+    sorted by key; only epic `epic` when given."""
+    out = []
+    try:
+        names = sorted(os.listdir(ARTIFACTS_DIR))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".codex-skipped.json"):
+            continue
+        key = name[:-len(".codex-skipped.json")]
+        if epic is not None and not key.startswith(f"{epic}-"):
+            continue
+        try:
+            with open(os.path.join(ARTIFACTS_DIR, name), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        out.append((key, data if isinstance(data, dict) else {}))
+    return out
+
+
+def emit_codex_skipped(epic=None):
+    """`--codex-skipped [--epic N]`: what the retro gate and the board need."""
+    import harness_config
+    marks = codex_skipped_markers(epic)
+    for key, d in marks:
+        print(f"CODEX_SKIPPED={key} reason={d.get('reason') or '?'} skipped_at={d.get('skipped_at') or '?'}")
+    print(f"CODEX_SKIPPED_COUNT={len(marks)}")
+    if epic is not None:
+        skipped = {k for k, _ in marks}
+        r = run([sys.executable, str(Path(__file__).resolve().parent / "sprint-status.py"), "epic-stories", str(epic)])
+        rows = [(ln.split("\t") + [""])[:2] for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
+        # stories that are not done yet have no marker yet and don't break a run of skips
+        order = [k for k, st in rows if k in skipped or st.strip() == "done"]
+        pairs = [f"{a},{b}" for a, b in zip(order, order[1:]) if a in skipped and b in skipped]
+        print("CONSECUTIVE=" + (";".join(pairs) if pairs else "none"))
+    gate = (harness_config._cli_get("codex_skip_gate", "warn")[0] or "warn").strip().strip("'\"").lower()
+    print("GATE=" + (gate if gate in ("warn", "block") else "warn"))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Single-source-of-truth state query for the super-harness pipeline")
     parser.add_argument("key", nargs="?", help="story key, e.g. 1-3-postgresql-baseline-schema")
@@ -1199,6 +1263,9 @@ def main():
                         help="print the resolved story spec path (spec-<key>.md, legacy <key>.md) and exit")
     parser.add_argument("--in-flight", action="store_true",
                         help="list story keys with harness/<key>/start but no harness/<key>/done tag (oldest first)")
+    parser.add_argument("--codex-skipped", action="store_true",
+                        help="list unresolved <KEY>.codex-skipped.json markers + CONSECUTIVE= + GATE= (issue #44)")
+    parser.add_argument("--epic", default=None, help="(with --codex-skipped) only this epic")
     parser.add_argument("--stage", type=int, choices=[1, 2, 3, 4, 5, 6],
                         help="(with --resume-prompt or --halt-recovery-check) which stage to inspect")
     args = parser.parse_args()
@@ -1206,6 +1273,9 @@ def main():
     if args.in_flight:
         for k in list_in_flight():
             print(k)
+        return
+    if args.codex_skipped:
+        emit_codex_skipped(args.epic)
         return
     if not args.key:
         parser.error("story key is required (except with --in-flight)")

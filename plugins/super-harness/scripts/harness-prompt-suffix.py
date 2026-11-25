@@ -25,6 +25,12 @@ Output (stdout): text block to append to a subagent prompt. Currently:
   - All stages: task-tools ban (issue #9 finding 2, v0.1.39) — subagents must
     not call TaskCreate/TaskUpdate/TaskList; the orchestrator's task list is
     not theirs to touch.
+  - All stages: completion marker + background sub-agents (issue #42) — the
+    final message ends with `SUPERH_RESULT: <object> <stage> <ok|blocked|failed>`;
+    a notification without it is interim. Sub-agents always run in the
+    background, so the agent keeps its turn until their results are in.
+  - build / implement / 2 / 4 / chore: one full test suite or image build at a
+    time, in verification_commands order, sub-agents included (issue #43).
   - Stages 2 / 4: process-marker ban (issue #8, v0.1.39) — sandbox skips go
     into dev-result.json checks_skip_reasons, never a `<KEY>.*-skipped.json`
     marker file.
@@ -256,12 +262,23 @@ DEFERRED_SCAN_BLOCK = f"""**Deferred-work 扫描约定**（schema v1 — 2026-05
 
 BUILD_CONTRACT_BLOCK = f"""**bmad-build-auto 调度契约（harness 强制）**：
 
-1. 用 Skill 工具调用 `bmad-build-auto`，把上面的「Build intent」作为它的调用意图。一直跑到它按自身 HALT 协议给出终态（`done` / `blocked` / `ready-for-dev`）为止，中途不要停下来汇报。
-2. 它要求的子 agent 一律**同步阻塞**调用，显式传 `run_in_background: false`（bmad-build-auto 无人值守，后台子 agent 永远不会把控制权交回来）。工具结果仍然显示子 agent 在后台运行（`Async agent launched`）时，不要结束本轮，等它的完成通知。嵌套子 agent 的完成通知有时会送到上一层而不是你这里（issue #20）：通知迟迟不来，而那个子 agent 负责的产物已经落地（spec 的 status 或 Tasks 勾选推进了、它该写的文件已经出现）时，按产物继续下一步，并在返回报告里写一行「<子 agent 描述> 的完成通知没有送到，按产物继续」。产物没落地时继续等，不要因为没有输出就判它卡住。
+1. 用 Skill 工具调用 `bmad-build-auto`，把上面的「Build intent」作为它的调用意图。一直跑到它按自身 HALT 协议给出终态（`done` / `blocked` / `ready-for-dev`）为止，中途不要停下来汇报，等子 agent 或全量测试的时候也不要结束本轮。
+2. 它要求的子 agent 会在后台运行，传了 `run_in_background: false` 也一样。bmad-build-auto 无人值守，每个子 agent 都要等到它的结果（完成通知或落地的产物）再往下走，怎么等、怎么认中途通知见下面「结束标记和后台子 agent」一节。
 3. 进入 step-02 写 spec **之前**，先 Read `.claude/harness/prompt-suffixes/bmad-build-auto-suffix.md`，按其中要求写 spec：slug = story key 原文、frontmatter `context:` 挂实现清单、cross_story_artifacts / planning_artifacts 声明、epic 第一个 story 的继承段、deferred 注入项处理。
 4. git：只允许 bmad-build-auto Finalize 步骤自己创建的本地 commit。禁止 push、建 / 切分支、打 tag、amend、rebase、reset、stash、checkout 别的文件。harness 会在你返回后审计 `harness/<KEY>/start..HEAD` 区间。
 5. 不要改 `{_ARTIFACTS_REL}/sprint-status.yaml`（harness build-sync 统一推进）；新的延后项走 spec frontmatter `deferred:`，不要直接写 `{_DEFERRED_WORK_REL}`（spec Tasks 要求翻转既有 FU 状态的除外）。
 6. 若 bmad-build-auto 因 `uv` 不可用、`no subagents` 等环境原因 HALT，原样报告它的输出，不要绕过它直接实现代码。"""
+
+# Issue #46: on frontend-only diffs the internal review judged backend-contract
+# bugs false (the callee is not in the diff): 401 findings, 0 high; codex found
+# 22 high on the same stories. The triage runs in the agent that runs
+# bmad-build-auto (step-04), so the rules go into the build suffix; the reviewer
+# layers are context-free sub-agents, so the agent appends one paragraph to them.
+BUILD_REVIEW_CONTRACT_BLOCK = """**review 里的跨模块调用（issue #46）**：bmad-build-auto 的 step-04 review 和 triage 由你执行，下面三条在这一步生效，B3 的 follow-up review 同样适用。
+
+1. diff 调用了别的模块的接口（前端调后端 API、服务调别的服务、调共享库里的写操作）时，问题常出在被调用方怎么实现，而 diff 里只有调用方。启动各 review 层子 agent 时，在 edge-case-hunter、verification-gap 和项目自己加的层（blind-hunter 按设计只看 diff，不加）的 prompt 末尾接上这一段：「diff 调用了别的模块的接口时，找到被调用接口的实现读一遍：它接受什么样的请求（参数、必填项、范围字段如 org_id）、按什么范围取数据或判权限、有哪些副作用（级联删除、状态翻转、凭据轮换、整包覆盖）、失败或结果未知时返回什么。按被调用方的真实行为判断这次调用对不对，引用被调用方的文件和行号。」triage 核实这类 finding 时，你自己也要读被调用接口的实现，不能只看 diff 里的调用方。
+2. triage 把一条 finding 判成 `false`、或因为「被调用方会处理」「后端只看某个字段」之类的理由 reject 时，证据里要写出被调用方代码的文件和行号（如 `services/org/scope.go:88-104`），说明那段代码为什么让 finding 不成立。写不出被调用方的位置，就判 `maybe-false`，按 step-04 的规则写清楚要查什么才能定论（如果成立会是 medium 或 high 的，照常走 defer 记进 spec 的 `deferred:`），不要判 `false`。
+3. 被判 `false` 的 finding，不要为它补测试用例去钉住当前的实现形状（例如断言「请求不带 org_id」）。这样的用例会把一个可能错误的请求形状固定下来，以后谁修它谁就得先改测试。需要补测试的，只补 finding 和代码都认可的行为。"""
 
 BUILD_DEFERRED_NOTICE_BLOCK = """**Deferred-work 注入提示（C11）**：「Build intent」里可能带一段 `## Deferred-work 待消化提示（auto-injected by C11）`，由主 agent 用 `grep_pending_deferred_for_story.sh <KEY>` 生成，列出 target 指向本 story、仍 open 的 FU 条目；`[epic-backlog]` 之后是本 epic 没指定 story 的遗留项（`[target:Epic N]`），门槛更高，本 story 本来就要改到那块代码才纳入。它是规划阶段的参考上下文，不是额外目标：按 `bmad-build-auto-suffix.md` §3 处理（自然范围内的写成 task + ledger 翻转 task，会膨胀范围的放过）。为空时跳过。"""
 
@@ -299,10 +316,89 @@ FLAKY_BLOCK = """**全量测试按负载抖动处理时要留下依据（issue #
 python3 .claude/harness/scripts/superh.py flaky <story key> --test '<失败的用例名>' --excerpt-file <存着失败输出的文件>
 ```
 
-- 每个失败的用例一个 `--test`，名字写成测试框架报出来的全名（如 `crate::mod::tests::waits_for_event`、`TestFoo/sub_case`）。`--excerpt-file` 放失败输出里关键的那几行（断言、超时、panic 信息），没有文件就用 `--excerpt '<几行原文>'`。命令会自己记下当时的 load average 和 CPU 数。
+- 每个失败的用例一个 `--test`，名字写成测试框架报出来的全名（如 `crate::mod::tests::waits_for_event`、`TestFoo/sub_case`）。`--excerpt-file` 放失败输出里关键的那几行（断言、超时、panic 信息），没有文件就用 `--excerpt '<几行原文>'`。命令会自己记下当时的 load average、CPU 数，以及本流水线同时在跑的命令（输出里的 `CONCURRENT=` 行）。
 - 说不出是哪个用例失败的（输出被截断、没留下来），不能按抖动处理：重跑一次全量测试拿到用例名；还是拿不到就按失败处理。
 - 命令输出 `REPEATED=` 时，这个用例已经在别的 story 里被判为抖动过，在返回报告里写一句，不要自己改用例或跳过它。
-- 在 spec 的验证记录（`## Auto Run Result` 或 Verification）里写一行：哪些用例按负载抖动处理、单独重跑通过、当时的 load average。"""
+- 在 spec 的验证记录（`## Auto Run Result` 或 Verification）里写一行：哪些用例按负载抖动处理、单独重跑通过、当时的 load average，`CONCURRENT=` 列出了流水线自己的命令时也写上。"""
+
+
+# issue #43: build agents ran Go's full suite while the web suite, a sub-agent's
+# vitest run or `dev/up.sh` image builds were going on the same machine; the load
+# they made (up to 22 on 4 cores) then failed timing-sensitive tests that were
+# written off as load jitter. One heavy command at a time, in the order of
+# verification_commands, for the agent and everything it dispatches.
+HEAVY_SERIAL_STAGES = {"build", "implement", "2", "4", "chore"}
+
+
+def _heavy_serial_block() -> str:
+    text = """**全量测试和镜像构建一次只跑一套（issue #43）**：同一台机器上，全量测试、镜像构建这类重命令不要同时跑，例如 `go test ./...`、vitest / jest 全量、`cargo test --workspace`、`mvn verify`、`docker build`、`dev/up.sh`。几套叠在一起，负载会到 CPU 数的几倍，测试里的超时和等待因此失败，事后又被当成负载抖动。
+- 按项目级验证命令（`verification_commands`）列出的顺序跑，一条跑完再跑下一条。不要用 `&`、后台 Bash 或几个子 agent 同时跑。
+- 你派出的子 agent 也遵守这一条，派它时把这一段原样带上。子 agent 在跑全量测试或构建时，你不要同时跑另一套，等它结束再跑。
+- 单个用例、单个包的定向测试不受限制。"""
+    if _build_slots():
+        text += "\n- 编译令牌（build-slot）管的是几路 lane 之间，同一路里的重命令仍然一次一套。"
+    return text
+
+
+# issue #42: Claude Code runs every sub-agent in the background — passing
+# `run_in_background: false` changes nothing, the call returns "Async agent
+# launched" and a completion notification arrives later. An agent that ends its
+# turn while waiting sends its dispatcher a notification that looks final but
+# isn't ("Waiting for the full test run"), and nested notifications sometimes land
+# one level too high (#20). So every dispatched agent ends its final message with
+# a fixed marker line; the dispatcher treats a notification without it as interim
+# and accepts only marker + artifacts (pipeline.md §−1 (a)).
+RESULT_MARKER = "SUPERH_RESULT:"
+RESULT_STAGE_NAMES = {"4": "codex-fix", "6": "retro"}
+
+
+def result_stage_name(stage: str) -> str:
+    return RESULT_STAGE_NAMES.get(stage, stage)
+
+
+def _completion_block(stage: str) -> str:
+    name = result_stage_name(stage)
+    return f"""**结束标记和后台子 agent（issue #42）**：
+1. 任务真正结束时（做完了、按规则停下了、或者出了意外），最终返回 message 的最后一行写结束标记，单独一行，前后不加别的字：
+
+   ```
+   {RESULT_MARKER} <对象> {name} <ok|blocked|failed>
+   ```
+
+   `<对象>` 写 story key；没有 story key 的任务写 prompt 里给的对象（epic retro 和 retro 残余处理写 `epic-<N>`，retro 行动项兑现写行动项编号）。`ok` 是按 prompt 做完了；`blocked` 是按规则停下、要人处理（bmad-build-auto HALT blocked 也写这个）；`failed` 是其他意外。派你的一方把没有这一行的消息一律当作中途消息，不验收，也不往下走。所以还在等子 agent 或命令时不要写这一行，也不要结束本轮。
+2. 你派的子 agent 一律在后台运行：传了 `run_in_background: false` 也一样，工具结果是 `Async agent launched`，它做完时你会收到一条完成通知。派出之后、拿到结果之前不要结束本轮：你一结束，派你的一方收到的就是一条中途消息；lane 模式下 headless 进程还会直接退出，子 agent 被一起结束。等的时候用前台 Bash 循环检查它负责的产物有没有落地（spec 的 status、Tasks 勾选、它该写的文件），每次两三分钟（太长的前台命令可能被自动转到后台，转过去就不算在等了）；环境不许前台 `sleep` 时，在 `python3 -c` 里用 `time.sleep` 轮询。一轮结束，看有没有新的完成通知，没有就再开一轮。后台 Bash 和 Monitor 不能代替这一步：它们在跑的时候你的本轮照样会结束。
+3. 派子 agent 时，description 以 story key 开头，再写它做什么（如 `<KEY> implement`、`<KEY> review`）。完成通知送错了地方时，别人靠 description 认出它是谁派的。
+4. 完成通知只是一个信号，往下走之前核对它负责的产物。它的 prompt 带着本节时，最后一行应当是结束标记；没有这一行，或者产物还没落地，就是中途通知：继续等，不要重派，可以用 SendMessage 问它进度。bmad-build-auto 自己的 review 子 agent 不带本节，按它的返回格式和产物判断。
+5. 嵌套子 agent 的完成通知有时送不到你这里（issue #20）。通知迟迟不来、而那个子 agent 负责的产物已经落地时，按产物继续，在返回报告里写一行「<子 agent 描述> 的完成通知没有送到，按产物继续」；产物没落地就继续等，不要因为没有输出就判它卡住。反过来，收到不是你直接派出的子 agent 的完成通知时，不要自己接着做那一步，用 SendMessage 把原文转给派它的那个子 agent，开头写「这是你派的 <描述> 的完成通知，按它继续」。"""
+
+
+# issue #40 / #41: a lane worker fast-forwarded the shared submodule mainline
+# before its lane merged; in run-inline the main agent advancing it after B4 was
+# twice flagged by the follow-up review as breaking the spec's "never advance
+# the mainline" rule. One rule, worded per mode. super-harness launch exports
+# SUPERH_WORKTREE to the worker, so its presence means lane mode.
+SUBMODULE_STAGES = {"build", "implement", "4", "chore"}
+
+
+def _submodule_block(stage: str) -> str:
+    if not (_REPO_ROOT / ".gitmodules").is_file():
+        return ""
+    lane = bool(os.environ.get("SUPERH_WORKTREE"))
+    head = ("**子模块（本仓库有 .gitmodules）**：子模块里的改动只提交到本 story 自己的子模块分支，"
+            + ("lane 模式下 super-harness prepare 已经在子模块里切到本路分支（`<分支前缀><story key>`），沿用当前分支，"
+               if lane else "没有现成的就在子模块里 `git switch -c story/<story key>`，")
+            + "然后在父仓库提交子模块指针。不要快进、合并或推送子模块的共享主线（parallel.yaml `submodules` 配的主线分支、"
+            "上游 remote 的主线分支），项目语境或 spec 写了直接快进的也一样。")
+    if lane:
+        mode = ("本次是 lane 模式（/super-harness:run）：子模块主线由 super-harness integrate 合流时前移。"
+                "review 时不要因为主线没有前移判 finding。")
+    else:
+        mode = ("本次是 run-inline 模式：子模块主线由主 agent 在 B4 build-sync 之后用 `superh.py submodule-advance` 前移，"
+                "这是 harness 的流程步骤。review 看到 story 收口时主线被前移，不算违反「不前移主线」一类的规则，不要判成 finding；"
+                "子 agent 自己仍然不前移。")
+    fix = ("\n\n改了子模块里的文件，先进子模块提交，再交回：`harness-commit.py 4` 只 stage 父仓库里的子模块指针，"
+           "子模块里还有没提交的改动时它会 halt 并输出 `SUBMODULE_DIRTY=<路径>`。") if stage == "4" else ""
+    return head + mode + fix
 
 
 def _verification_block() -> str:
@@ -319,7 +415,8 @@ BUILD_SELF_REPORT_BLOCK = """**返回报告（强制，stop 前最后一步）**
 1. bmad-build-auto 的终态 status 与 blocking condition（如有）；
 2. spec 文件路径；
 3. 用 Bash 实跑的 `git status --porcelain` 完整输出（代码块）；
-4. 用 Bash 实跑的 `git log --oneline harness/<KEY>/start..HEAD` 输出（代码块）。
+4. 用 Bash 实跑的 `git log --oneline harness/<KEY>/start..HEAD` 输出（代码块）；
+5. 最后一行是结束标记 `SUPERH_RESULT: <KEY> build <ok|blocked|failed>`（见「结束标记和后台子 agent」一节），只在 bmad-build-auto 给出终态之后写。
 
 不要凭记忆复述——主 agent 会拿这些输出和 build-verify 的审计结果交叉核对。"""
 
@@ -408,17 +505,21 @@ def write_suffix_file(stage: str, text: str) -> str:
 
 def build_suffix(stage: str) -> str:
     slot = [_build_slot_block()] if _build_slots() else []
+    sub = [b for b in [_submodule_block(stage)] if b and stage in SUBMODULE_STAGES]
     blocks = []
+    heavy = [_heavy_serial_block()] if stage in HEAVY_SERIAL_STAGES else []
+    done = _completion_block(stage)
     if stage == "build":
-        blocks = [BUILD_CONTRACT_BLOCK, BUILD_DEFERRED_NOTICE_BLOCK, _verification_block(), *slot,
-                  FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK, BUILD_SELF_REPORT_BLOCK, BUILD_ANSWER_POLICY_NOTE,
+        blocks = [BUILD_CONTRACT_BLOCK, BUILD_DEFERRED_NOTICE_BLOCK, _verification_block(), *slot, *heavy, *sub,
+                  FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK, BUILD_SELF_REPORT_BLOCK, done, BUILD_ANSWER_POLICY_NOTE,
                   ANSWER_POLICY_BLOCK]
+        blocks.insert(1, BUILD_REVIEW_CONTRACT_BLOCK)
         return "\n\n---\n\n".join(blocks)
     if stage == "implement":
-        blocks = [Q6_FULLSTACK_REVIEW_BLOCK, IMPLEMENT_MARKER_BLOCK, *slot, FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK,
-                  ANSWER_POLICY_BLOCK]
+        blocks = [Q6_FULLSTACK_REVIEW_BLOCK, IMPLEMENT_MARKER_BLOCK, *slot, *heavy, *sub, FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK,
+                  done, ANSWER_POLICY_BLOCK]
         return "\n\n---\n\n".join(blocks)
-    blocks += slot
+    blocks += slot + heavy + sub
     if stage in RESUME_STAGES:
         blocks.append(resume_block(stage))
     if stage in DEFERRED_SCAN_STAGES:
@@ -439,6 +540,7 @@ def build_suffix(stage: str) -> str:
         blocks.append(TASK_TOOLS_BAN_BLOCK)
     if stage in GIT_STATUS_STAGES:
         blocks.append(GIT_STATUS_SELF_REPORT_BLOCK)
+    blocks.append(done)
     blocks.append(ANSWER_POLICY_BLOCK)
 
     # Two newlines + horizontal rule between blocks for clean rendering when pasted into a prompt.

@@ -40,12 +40,13 @@
                      ▼
             合流（调度者，串行）
    superh integrate：rebase 到 sprint 分支 → 账本冲突自动消解 → 搬 tag
+                     → 比对 rebase 改了内容的提交 → integrate_hook_command（按配置）
                      → lane 内 build-verify → verify_command（按需）→ ff 合并
    代码冲突 → 合流冲突子 agent（prompts/merge-fix.md）→ 修不了就留给人
                      ▼
             收口（调度者，串行，主 worktree）
    B4 build-sync → done tag → cleanup
-   epic 全部 done → ⑥ retro / ⑥.5
+   epic 全部 done → epic_verify_command（按配置）→ ⑥ retro / ⑥.5
 ```
 
 - 调度者：主 agent。所有确定性的判断都交给 `scripts/superh.py`，主 agent 只读 `tick` 的 JSON 做分派。
@@ -77,18 +78,20 @@ launch 时会清掉从调度者会话继承来的 `CLAUDECODE`、`CLAUDE_CODE_SE
 |---|---|---|
 | `run.json` | 调度者（`start-run`） | 本次运行固定的 sprint 分支、`--slots` 覆盖值、`--epic` 限定的 epic（`epics`，issue #38） |
 | `dispatcher.lock` | 调度者（`start-run` 取得，`end-run` 释放） | 持有调度权的会话：pid 和进程启动时间。见 §4.3 |
-| `lanes/<KEY>.json` | 调度者（prepare / integrate / mark / retry / cleanup / abandon） | phase、分支、worktree、rebase 的 onto、要搬的 tag、自动消解记录；prepare / integrate 进行中的标记（pid、启动时间、子进程组）和被打断的次数；held 时的 `hold_kind` / `hold_reason` |
+| `lanes/<KEY>.json` | 调度者（prepare / integrate / mark / retry / cleanup / abandon） | phase、分支、worktree、rebase 的 onto、要搬的 tag、自动消解记录；prepare / integrate 进行中的标记（pid、启动时间、子进程组）和被打断的次数；held 时的 `hold_kind` / `hold_reason`；合流时的记录：worker 说没跑完的验证（`worker_verify`）、合流验证的结果（`verify_result`）、rebase 时内容变了的提交（`rewritten_changed`）和它们的检查结果（`rebase_checked`）、`integrate_hook_command` 改过 lane（`hook_changed`） |
 | `lanes/<KEY>.proc.json` | `launch` 包装进程 | pid、session id、attempt、退出码、最后的 result 文本、花费、worker 实际用的模型（stream 的 init 事件）、没带 harness 后缀的派发（`suffix_missing`） |
-| `lanes/<KEY>.result.json` | worker（`superh report`） | status、summary、codex 跳过原因、follow-up 提示、halt 原文 |
+| `lanes/<KEY>.result.json` | worker（`superh report`） | status、summary、codex 跳过原因、follow-up 提示、halt 原文；B1 的验证没跑完时 `verify: incomplete` 和 `verify_note`（issue #45） |
 | `logs/<KEY>.attempt-N.*` | `launch` | 渲染后的 prompt、stream-json 全量日志、stderr |
 | `lanes/<KEY>.reopen.json` | worker（`superh reopen`） | 本 story 自己重开 spec 的次数（按推荐项代答最多 2 次，验证超时重跑 1 次） |
 | `lanes/<KEY>.notes.json` | `reopen` / `resume` / `override` | 还没有 spec 时的答复，下一次渲染 worker prompt 时带进 B1 intent |
 | `decisions.json` | worker（`reopen`）、调度者（`decide`、`resume`）、`launch` / `integrate`（漏后缀的派发、spec 里的待确认项）、用户（`confirm`、`override`） | 决策收件箱。这是唯一一个多写入者的文件，所有写入都在同一把 flock 下做完整的读改写。`kind`：`decision`（reopen 代答）、`dispatcher`、`audit`（漏后缀）、`spec`（worker 写在 spec `### 待用户确认` 段的取舍，带 `spec_ref` 和可选的 `merged_into`；`options` 只放没采用的备选，其他 kind 的 `options` 含采用项） |
 | `resources.json` | `launch`（acquire）、`mark done` / `abandon` / `end-run --finished`（release），经 flock | 已经执行过 `resource_acquire`、还没 release 的资源 |
 | `post_epic.json` | `post-epic` | 等 lane 停下再执行的 epic（`pending`）和已执行过的 epic（`done`） |
+| `epic_verify.json`、`epic-verify/epic-<N>.md` | `epic-verify` | 进行中的标记（pid、启动时间、子进程组，`op`）、被打断的次数、各 epic 的结果（`results`）；`.md` 是交给 retro 的结果文件：命令输出的末尾和这个 epic 各路的合流记录（issue #45） |
 | `disk.json` | `disk-cleanup`、`tick` | 这次余量不足时已经执行过的 `disk_cleanup_command`（`cleanup_ran`）；余量回到阈值以上时 tick 把它清掉 |
 | `lanes/<KEY>.mem.json` | `launch` 的采样线程 | worker 运行期间每 10 秒记一次 MemAvailable（留最近两分钟）和最低值。launch 自己被杀时文件还在，用来判断 `reclaimed`（issue #34） |
 | `mem.json` | `mem-wait` | 正在等内存的 mem-wait 进程（`wait`），tick 看到它活着就不再给出 `mem-wait` |
+| `rate.json` | `rate-wait` | 正在等限流恢复的 rate-wait 进程（`wait`），tick 看到它活着就不再给出 `rate-wait`（issue #45） |
 | `build-slots/slot-<i>.lock`、`slot-<i>.json`、`wait-<pid>.json` | `build-slot`、integrate 的 `verify_command` | 编译令牌。`.lock` 用 flock 占用，`.json` 记着谁（lane、pid、命令）从什么时候占着、谁在等，进程不在了的记录不算 |
 | `flaky.json` | worker 和子 agent（`flaky`，经 flock）、用户（`flaky --known`） | 按负载抖动处理过的测试用例：story、用例名、失败输出摘录、当时的 load average 和 CPU 数（`items`），以及登记为已知抖动的用例（`known`）。issue #37 |
 | `lanes/<KEY>.keep-<n>.patch` | `keep-patch` | B1 bad_spec 回环回退代码之前存下的实现（issue #34）。retry 时工作树里没有这些改动的，worker prompt 会指向它；cleanup 时删掉 |
@@ -108,17 +111,18 @@ superh 写的文件（上表的状态文件，以及合流时写进 lane worktre
 | done / abandoned | phase 为 done / abandoned | |
 | conflict | phase = conflict（rebase 停在代码冲突上）。lane 的 `conflicts` 记着每次冲突时 sprint 分支的 head、冲突文件、和哪几路冲突、是否允许再派子 agent（issue #33） | 是 |
 | preparing / integrating（进行中） | lane 上有 prepare 或 integrate 的进行中标记，且记录的进程还活着（pid 和启动时间都对得上） | |
-| held | phase = held。`hold_kind` 说明原因：`prepare`、`env`（worker 启动前环境没起来）、`resource`（`resource_acquire` 失败）、`verify-env`、`build-verify`、`verify`、`lane-dirty`、`rebase`、`ledger`（rebase 后 deferred-work.md 有 FU 对不上）、`branch-missing`、`worktree-missing`、`foreign`（分支或目录不是 superh 建的）、`interrupted`（prepare / integrate 被杀超过 2 次）、`retry-limit`、`git-error`、`error`、`disk`（合流验证连续 3 次因磁盘写满失败）、`sequence`（合流前顺延递增编号失败，issue #35）、`submodule`（子模块自动合并后 `submodule_check_command` 没通过，issue #36） | 是 |
+| held | phase = held。`hold_kind` 说明原因：`prepare`、`env`（worker 启动前环境没起来）、`resource`（`resource_acquire` 失败）、`verify-env`、`build-verify`、`verify`、`lane-dirty`、`rebase`、`ledger`（rebase 后 deferred-work.md 有 FU 对不上）、`branch-missing`、`worktree-missing`、`foreign`（分支或目录不是 superh 建的）、`interrupted`（prepare / integrate 被杀超过 2 次）、`retry-limit`、`git-error`、`error`、`disk`（合流验证连续 3 次因磁盘写满失败）、`sequence`（合流前顺延递增编号失败，issue #35）、`submodule`（子模块自动合并后 `submodule_check_command` 没通过，issue #36）、`rebase_check`（rebase 时内容变了的提交没通过 `rebase_commit_check_command`）、`hook`（`integrate_hook_command` 失败；这两个见 issue #45） | 是 |
 | integrating | phase 为 integrating / merged | |
 | queued | phase 为 prepared，或 preparing 但进程已不在（prepare 被打断，待重做），或这一次 attempt 还没有 proc 记录 | |
 | working | proc 没有退出码，launch 进程或 claude 子进程有一个还活着（pid 和启动时间都对得上，防止 pid 被复用后误判） | |
+| rate_limited | 进程丢失或退出时没有回报，stream 日志最后的 `result` 事件是 `api_error_status: 429`，或者文字里有 `hit your weekly limit`、`temporarily limiting requests`（`is_error` 时 `API Error ... rate limit` 也算）。恢复时间和种类（`weekly` / `server`）存在 lane 的 `rate_limit_until`、`rate_limit_kind`（issue #45） | 到点后自动 retry；weekly 先试一路 |
 | disk_full | 进程丢失或退出时没有回报，并且 stream / stderr 日志末尾、result 文本、日志写入错误里有 `No space left on device`、`os error 28`、`ENOSPC`、`[Errno 28]`，或者退出时（进程丢失的看现在）磁盘余量低于阈值；或者 worker 回报 `disk_full`；或者回报 blocked / failed 而 summary、halt 里有这些报错（这时不看构建日志，story 自己的测试可能就会打印 ENOSPC） | 余量回来后自动 retry，每路最多 2 次 |
 | reclaimed | 进程丢失或被结束、没有回报，`<KEY>.mem.json` 里最后两分钟有低于 `mem_min_available_gb` 的采样（没有采样记录的看现在）；拿得到退出信号时还要是 SIGKILL | 内存回来后自动 retry，一次一路，每路最多 2 次 |
 | crashed | proc 没有退出码，两个进程都已不在，worker 也没有回报 | 是（第一次自动 retry） |
 | failed | 退出了，但没有本次 attempt 的 result | 是 |
 | ready / blocked / failed / quota | 按 result.status | blocked / failed / quota 需要人 |
 
-`tick` 的 `next_action` 优先级：post-merge（已合入未收口）> integrate > retro > post-epic > disk-cleanup / disk-low > disk-retry > mem-retry > launch > mem-wait > wait > finished / stalled。磁盘余量低于 `disk_min_free_gb` 时（issue #31）不再派发新 lane，也不给出 integrate（推迟的在 `disk.deferred_integrate`），在跑的 lane 不受影响；等没有 lane 在跑时，配了 `disk_cleanup_command` 且这次还没执行过就给出 `disk-cleanup`，否则给出 `disk-low`（调度者 halt，等人腾空间）。余量够用时，`disk_retry` 里有磁盘写满停下、自动重试还没到上限的 lane 就给出 `disk-retry`。可用内存低于 `mem_min_available_gb` 时（issue #34）不再给出 launch 和 queued；有 `reclaimed` 的 lane 还没用完自动重试次数时，新 story 也不派发。内存够用、上一路重排后已过 10 分钟观察期时给出 `mem-retry`（`mem_retry` 里只有一路）；还要等内存或观察期、又没有 mem-wait 在跑时给出 `mem-wait`，调度者在后台执行 `superh.py mem-wait`，它在可以重排时退出、把调度者唤醒。有 epic 在等 `post_epic_command`（`post_epic` 非空）时不再派发新 worker，等在跑的 lane 都停下才给出 `post-epic`。合流排在启动前面，是为了让依赖它的 story 尽早变成就绪。有 integrate 正在进行时，tick 不再给出别的 integrate、post-merge 或 retro。`quota_hold` 时 launch 和 queued 都不再派发。tick 的 JSON 另有 `preparing`、`integrating`（进行中的 key）和 `orphaned`（launch 进程已退出、claude 子进程还在跑的 key；调度者对它们执行 `superh.py watch <KEY>`，子进程退出时会被唤醒）。
+`tick` 的 `next_action` 优先级：post-merge（已合入未收口）> integrate > epic-verify / retro（配了 `epic_verify_command`、这个 epic 还没有结果时先给 epic-verify）> retro-gate > post-epic > disk-cleanup / disk-low > disk-retry > mem-retry > rate-retry > regate > launch > mem-wait > rate-wait > wait > finished / stalled。`retro_gate` 是 block 时（issue #39），每次派发之前用 `grep_pending_dev_retro_items.sh` 查主 worktree 的 sprint-status：有未兑现的 dev 项，要启动的 lane（新 story、spec 还没提交的 queued lane、被 gate 拦在 Finalize 的 lane）都不派发，给出 `retro-gate`，调度者先跑 pipeline.md §0.A.0；兑现之后，兑现之前开的 lane 里 sprint-status 还是旧的，给出 `regate`，`superh.py regate` 把它们 rebase 到 sprint 分支再派发。API 限流停下的 lane（issue #45）到点后给出 `rate-retry`：server 类到点的都重排，weekly 类先重排一路，跑满 5 分钟没再撞上限才放开其余的；30 分钟内两路以上撞上 weekly limit 时不派发新 lane，还没到点时给出 `rate-wait`。磁盘余量低于 `disk_min_free_gb` 时（issue #31）不再派发新 lane，也不给出 integrate（推迟的在 `disk.deferred_integrate`），在跑的 lane 不受影响；等没有 lane 在跑时，配了 `disk_cleanup_command` 且这次还没执行过就给出 `disk-cleanup`，否则给出 `disk-low`（调度者 halt，等人腾空间）。余量够用时，`disk_retry` 里有磁盘写满停下、自动重试还没到上限的 lane 就给出 `disk-retry`。可用内存低于 `mem_min_available_gb` 时（issue #34）不再给出 launch 和 queued；有 `reclaimed` 的 lane 还没用完自动重试次数时，新 story 也不派发。内存够用、上一路重排后已过 10 分钟观察期时给出 `mem-retry`（`mem_retry` 里只有一路）；还要等内存或观察期、又没有 mem-wait 在跑时给出 `mem-wait`，调度者在后台执行 `superh.py mem-wait`，它在可以重排时退出、把调度者唤醒。有 epic 在等 `post_epic_command`（`post_epic` 非空）时不再派发新 worker，等在跑的 lane 都停下才给出 `post-epic`。合流排在启动前面，是为了让依赖它的 story 尽早变成就绪。有 integrate 或 epic-verify 正在进行时，tick 不再给出别的 integrate、post-merge、epic-verify 或 retro。`quota_hold` 时 launch 和 queued 都不再派发。tick 的 JSON 另有 `preparing`、`integrating`（进行中的 key）和 `orphaned`（launch 进程已退出、claude 子进程还在跑的 key；调度者对它们执行 `superh.py watch <KEY>`，子进程退出时会被唤醒）。
 
 ### 4.3 调度锁
 
@@ -206,16 +210,23 @@ rebase 完成后、ff 之前，在 lane worktree 里重跑一次 `harness-commit
 
 build-verify 只审计提交区间，不跑测试。两条 lane 各自在 B1 里测试通过，合在一起仍可能出问题，所以 build-verify 通过后还有一道合流验证门：`parallel.yaml` 配了 `verify_command` 时，integrate 在 lane worktree 里用 `sh -c` 跑它（超时取 `verify_timeout_sec`，默认 1800 秒；环境变量 `SUPERH_KEY`、`SUPERH_WORKTREE`、`SUPERH_MAIN_ROOT`）。这时 lane 的树就是 ff 之后 sprint 分支的树。
 
-- 只在这一路确实被 rebase 到更新的 sprint 提交上时才跑。没 rebase 的 lane 树没变，B1 已经测过。
-- 输出 `VERIFY=passed|failed|skipped-unset|skipped-not-rebased`。
+- 默认（`verify_when: rebased`）只在这一路确实被 rebase 到更新的 sprint 提交上时才跑，没 rebase 的 lane 树没变，按 B1 测过算。`verify_when: always` 每一路都跑。
+- B1 的验证并不总能跑完：磁盘不够、共用的编译目录在编译中途被挪走，worker 照样回报 ready，只在 spec 里写明哪些测试没跑（issue #45）。worker 回报时带 `--verify incomplete --note "<没跑的测试>"` 的，不论 rebase 与否都跑；`integrate_hook_command` 改动了 lane 的也跑。没配 `verify_command` 时没法补跑，integrate 输出 `WARN=`，看板列着这一路，直到这个 epic 的 retro done；ready 还没合流的这种 lane，看板在它那一行后面标「验证没跑完」。
+- 输出 `VERIFY_REASON=rebased|always|worker-incomplete|hook-changed`（跑了才有）和 `VERIFY=passed|failed|skipped-unset|skipped-not-rebased`。
 - 超过 `verify_timeout_sec` 时结束整个进程组（SIGTERM，3 秒后 SIGKILL），算作验证失败，测试进程不会在 lane worktree 里继续跑。
 - 失败时 lane 记为 held，sprint 分支不动。在 lane worktree 里修好并 commit，再跑 `superh.py integrate <KEY>`。integrate 接受因验证失败而 held 的 lane，重新走 build-verify 和验证。
 
 inline 模式没有这道门：B1 就在 sprint 分支那棵树上跑，测试已经覆盖。
 
+每一路的 `verify_command` 只覆盖它自己配的范围。`parallel.yaml` 配了 `epic_verify_command`（例如全量测试）时，一个 epic 的最后一路收口之后、retro 之前，tick 给出 `epic-verify`，调度者在后台执行 `superh.py epic-verify <N>`：在主 worktree（sprint 分支）上跑一次，超时取 `epic_verify_timeout_sec`，配了 `build_slots` 时也拿一个编译令牌。它跑的时候 tick 不给出 integrate 和收口，免得 ff 改动正在测试的树。结果连同这个 epic 各路的合流记录（合流验证的结果、worker 说没跑完的验证、rebase 时内容变了的提交、钩子改过 lane）写进 `epic-verify/epic-<N>.md`，retro 读它（retro 后缀「并行运行的合流记录」一节）。没通过只输出 `WARN=`，看板列出，不停止运行。被打断时下次重跑，超过 2 次记为 `interrupted`，不再挡 retro。没配这个命令时，调度者在 retro 前执行 `epic-verify <N> --notes-only`，只写合流记录。
+
 ### 7.6 rebase 之后的 hash 对应
 
 rebase 改写了 lane 的每个提交，spec 里 follow-up、codex 处理记录引用的 hash，以及 codex 报告 frontmatter 的 `head:`，指向的都是 lane 里的旧提交，合流后不在任何分支上（issue #25）。integrate 在第一次 rebase 前记下 lane 的原始 HEAD（`orig_head`），rebase 后按作者、作者时间和提交说明把 `base..orig_head` 的旧提交和 `onto..HEAD` 的新提交配对。rebase 不改这三项；patch-id 在重放到新基线后经常对不上（上下文变了、解过冲突），所以不用它。
+
+合流冲突在 rebase 停下的地方解决，改动并进了被改写的 story 提交，单独的 `fix(<KEY>): resolve merge` 提交只装 rebase 结束后的修补，看对应表也看不出 rebase 改了什么（issue #45）。所以 rebase 结束后，integrate 逐对比较新旧提交的改动行：取 `git diff-tree -p -U0`，去掉 `index` 行和 hunk 头里的行号再比，干净重放到新基线的提交比较结果相同。integrate 自己消解的账本（`sprint-status.yaml`、`epic-<N>-context.md`、`deferred-work.md`）和 `submodules` 里的子模块指针不参加比较，否则几乎每一路都会被标出来。内容变了的记进 lane 的 `rewritten_changed`，输出 `REBASE_CHANGED=<n>` 和每个提交一行 `REBASE_CHANGED_COMMIT=`，对应表多一列，标「变了」，表上方给出对比命令 `git range-diff <旧>~1..<旧> <新>~1..<新>`。看板在 epic retro 之前列出「rebase 时改了 N 个提交」。
+
+配了 `rebase_commit_check_command` 时，对每个内容变了的提交，用 `git worktree add --detach` 在 `worktree_root/.rebase-check-<KEY>` 检出它，在里面执行一次命令（例如只做语法检查，中间提交编不过会让以后的 bisect 停在那里），跑完删掉临时 worktree。失败时这一路记为 held（`rebase_check`），sprint 分支不动。人可以在 lane 里用 `git rebase -i` 把修补并进那个提交再重跑 integrate；决定接受这个中间提交时用 `integrate <KEY> --accept-rebase-check`。通过和接受过的提交记在 `rebase_checked` 里，重跑时不再检查。
 
 配对结果记在 lane 的 `rewrites`，输出 `REWRITTEN=<旧> → <新>`，并在合流验证通过后、ff 之前往 lane 里追加一个提交：spec 末尾加一张对应表（`### 合流 rebase 后的提交对应`），codex 报告 frontmatter 在 `head:` 后面加 `head_rebased:`。原文不改。这个提交被 hook 拒绝时只留 `WARN=`，不挡合流。spec 的 `baseline_revision` 是 lane 内提交时，integrate 另外输出 `BASELINE_REVISION_REBASED=`，B4 写 codex-skipped marker 时用它。
 
@@ -242,13 +253,31 @@ rebase 改写了 lane 的每个提交，spec 里 follow-up、codex 处理记录�
 2. 父仓库的 gitlink 改指到合并结果。`submodule_manifests` 里列的清单文件：没配 `submodule_manifest_command` 时，把文件里的旧提交号（全长或缩写）换成合并结果再三方合并；配了就执行它（环境变量 `SUPERH_SUBMODULE_PATH`、`SUPERH_SUBMODULE_COMMIT`、`SUPERH_SUBMODULE_OLD`、`SUPERH_MANIFEST`）。清单合不干净时留给子 agent。
 3. lane 自己在子模块里的分支只快进到合并结果，lane 里的子模块检出跟着切过去，build-verify 和 `verify_command` 用的就是合并后的代码。
 4. rebase 结束后执行 `submodule_check_command`（例如清单校验），失败时记为 held（`hold_kind=submodule`），sprint 分支不动。
-5. ff 进 sprint 分支之后，子模块主线分支只快进到新的 gitlink（不 force、不推远端），再在主 worktree 执行 `git submodule update -- <路径>`。这一步不依赖 `submodules` 配置：任何在主 worktree 里检出了的子模块，指针变了都会 update，否则主 worktree 会显示子模块有改动，下一次合流因为主 worktree 不干净而 halt。
+5. ff 进 sprint 分支之后，子模块主线分支只快进到新的 gitlink（不 force）。`submodules` 那一项配了 `push: <remote>` 时，再把主线推到这个 remote，同样只快进（issue #41）。然后在主 worktree 执行 `git submodule update -- <路径>`。这一步不依赖 `submodules` 配置：任何在主 worktree 里检出了的子模块，指针变了都会 update，否则主 worktree 会显示子模块有改动，下一次合流因为主 worktree 不干净而 halt。update 之前先从 lane 的子模块借来它的提交，主 worktree 里已经有的就不用去 url 取。
 
-合流在主 worktree 里串行执行，两路不会同时快进子模块主线。`cleanup` 删 lane worktree 之后，把这一路留在子模块里的分支（lane 分支同名的、lane 检出过的）删掉，前提是已经并入主线或 sprint 分支的 gitlink；没并入的不删，看板列出来。之前留下的可以用 `superh.py submodule-branches` 列出、`--prune` 删除，还检出在某个 worktree 里的跳过。
+`submodules` 的值可以是主线分支名（0.5.5 的写法），也可以是 `{branch: <主线>, push: <remote>, branch_prefix: <lane 分支前缀>}`。`branch_prefix` 留空时用 lane 分支的前缀。
+
+**本机路径的 url（issue #40）**。git 2.38.1 起，子模块命令默认拒绝 file 传输（`protocol.file.allow=user`）。子模块 url 是本机路径的项目，合流后的 `git submodule update` 会报 `transport 'file' not allowed`，主 worktree 的子模块停在旧提交上。脚本只给自己的子模块命令（submodule update、lane 初始化、从别的克隆 fetch、推送主线）加 `-c protocol.file.allow=always`，不改用户的 git 配置。update、快进、推送失败时只告警，sprint 分支已经合入了，不回退。告警记在 lane 的 `submodule_warn` 里，tick 的 `submodule_warn` 和 `attention`（阶段 `submodule-warn`）、看板都会列出。主 worktree 的子模块检出和指针对不上时，`postmerge` 先给出 `NEXT=submodule-update`，调度者执行 `superh.py submodule-update` 修好再继续收口；修不好就 halt。主线没能快进或推送失败的，人修好原因后执行 `superh.py submodule-advance`。
+
+**lane 从哪里取子模块（issue #41）**。integrate 用 `commit-tree` 生成的合并提交只在主 worktree 的子模块仓库里（`.git/modules/<路径>`），url 那边没有。lane 按 url 初始化子模块时，sprint 分支指向这种提交就取不到。所以 prepare 对 `submodules` 列出的子模块，在 lane 里执行 `git -c submodule.<name>.url=<主 worktree 的子模块 git 目录> submodule update --init`：url 只对这一条命令改写，共享配置里还是原来的 url。lane 的子模块是一个独立克隆，`origin` 指向主 worktree 的子模块仓库，检出在本路分支 `<branch_prefix><KEY>`。用 `--reference` 也能取到提交，但 lane 会通过 alternates 依赖主 worktree 的对象库，那边 gc 之后 lane 可能坏掉，所以没用它。prepare 先做这一步，再执行 `prepare_command`；项目自己的 `git submodule update --init` 看到子模块已经在正确的提交上，不会再去 url 取。
+
+**worker 不动主线（issue #40）**。worker prompt、lane 模式的约束（pipeline.md §−1 (c′)）和子 agent 的后缀都写明：子模块里只提交到本路分支，不快进、不合并、不推送子模块主线，项目惯例写了直接快进的也一样。后缀按模式区分：lane 模式写「主线由 integrate 前移」；run-inline 模式写「主线由主 agent 在 B4 之后用 `submodule-advance` 前移」，并说明 review 不要把这一步判成违规。仓库有 `.gitmodules` 但没配 `submodules` 时，`start-run` 和 `doctor` 输出一行 `WARN=`。
+
+**run-inline 的主线前移（issue #41）**。run-inline 没有 integrate。pipeline.md B4 在打 done tag 之后执行 `superh.py submodule-advance`：取当前分支 HEAD 上的指针，fetch 主线所在的 remote，确认指针是 `<remote>/<主线>` 的后代，快进本地主线，按 `push` 推送。不是后代、或者本地主线和指针分叉时 halt，不 force。codex 修复（B2.3）改了子模块里的文件、没在子模块里提交时，`harness-commit.py 4` 输出 `SUBMODULE_DIRTY=<路径>` 并 halt：它只 stage 父仓库的指针，收不了子模块里的文件。
+
+**子模块里的递增编号（issue #41）**。`sequences` 的 glob 落在 `submodules` 列出的路径下时，§7.7 的顺延进子模块做：按各个父提交上的 gitlink 在子模块里列出编号文件，本路新增的是 base 和 lane 两个 gitlink 之间新增的文件；改号在 lane 的子模块里 `git mv`，本路在子模块和父仓库里改过的文件里对旧文件名的引用一起换，先在子模块的本路分支上提交（`RENUMBER_SUBMODULE_COMMIT=`），再在父仓库提交新的 gitlink。之后 rebase 里的 gitlink 冲突照上面的第 1 步合并。没列在 `submodules` 里的子模块不支持，`start-run` 给出 `WARN=`。
+
+合流在主 worktree 里串行执行，两路不会同时快进子模块主线。`cleanup` 删 lane worktree 之后，把这一路留在子模块里的分支（lane 分支同名的、`<branch_prefix><KEY>`、lane 检出过的）删掉，前提是已经并入主线或 sprint 分支的 gitlink；没并入的不删，看板列出来。之前留下的可以用 `superh.py submodule-branches` 列出、`--prune` 删除，还检出在某个 worktree 里的跳过。它按每个子模块的 `branch_prefix` 找分支，也列出子模块各个 remote 上的（`refs/remotes/<remote>/<前缀>*`，`--fetch` 先刷新），并入了主线（本地主线、`<remote>/<主线>` 或 sprint 分支的 gitlink）的算已并入。远端分支只在 `--prune --remote` 时删除。
 
 ### 7.9 负载抖动的记录
 
 worker 跑全量测试失败、单独重跑通过时，常按「负载抖动」处理继续往下走，判断依据没有留下来（issue #37）。子 agent 的 prompt 后缀要求这时先执行 `superh.py flaky <KEY> --test <用例> --excerpt-file <失败输出>`，说不出用例名的不能按抖动处理。命令把用例名、输出摘录、当时的 load average 和 CPU 数记进 `flaky.json`。integrate 在 ff 之前把这一路的记录写成 spec 末尾的一张表（`### 负载抖动记录（super-harness）`），作为 lane 上的一个提交，输出 `FLAKY_RECORDED=`。同一个用例在两路以上被判为抖动时，tick 的 `flaky_repeat` 和看板列出它，由人决定修用例还是用 `flaky --known` 登记为已知抖动。负载高时让全量测试排队用 `build_slots`（§4.1 的编译令牌）。
+
+### 7.10 合流钩子
+
+有些编号写在文档内容里（改进登记 `IM-nnn`、拍板题 `Qnnn`），几路各自找「下一个号」会撞号，`sequences` 只看文件名，管不到（issue #45）。`parallel.yaml` 的 `integrate_hook_command` 在每次合流时执行：在 lane worktree 里，rebase 之后（没 rebase、直接 ff 的 lane 也执行），build-verify 和 `verify_command` 之前。环境变量给出 sprint 分支 head（`SUPERH_SPRINT_HEAD`）、本路提交在 sprint 分支上的起点（`SUPERH_LANE_BASE`）、开 lane 时的 sprint 提交（`SUPERH_PREPARE_BASE`）、是否 rebase 过（`SUPERH_REBASED`）和 `SUPERH_KEY`。
+
+命令留下的改动作为 lane 上的一个提交 `chore(<KEY>): integrate hook`（命令自己提交也可以，但不能把 HEAD 挪到别处），输出 `INTEGRATE_HOOK=changed` 和 `INTEGRATE_HOOK_COMMIT=`；没改动时 `INTEGRATE_HOOK=ok`。改动了 lane 时 `verify_command` 一定会跑。失败、超时、提交不了时，lane 退回执行前（`reset --hard` 加 `clean -fd`），记为 held（`hook`），输出 `INTEGRATE_HOOK=failed` 和 `HOOK_OUTPUT<<` 段，sprint 分支不动。合流被挂起后重跑 integrate，命令会再执行一次，所以它要能重复执行。
 
 ## 8. 收口
 
@@ -262,10 +291,11 @@ ff 之后，调度者在主 worktree 里按 pipeline.md 的调度模式执行 B4
 |---|---|
 | done tag 不存在，harness-state 为 `sync`（或为 `codex` 且 marker 还没写） | `sync`：按需写 marker，build-sync，commit，打 done tag |
 | done tag 不存在，harness-state 为 `tag-only`（build-sync 已 commit） | `tag` |
+| done tag 存在，tag 所在提交里 sprint-status 的这条 story 不是 done（tag 打在了 sync 之前，issue #45） | `sync`，另输出 `WARN=done tag 打早了` |
 | done tag 存在 | `finish` |
 | 其他 | `halt` |
 
-marker 只在文件不存在时写，避免重跑时 `skipped_at` 变化把文件弄脏、再被 build-sync 当成新改动提交。build-sync 返回 skip 时照样打 done tag，否则会一直停在 `sync`。
+marker 只在文件不存在时写，避免重跑时 `skipped_at` 变化把文件弄脏、再被 build-sync 当成新改动提交。sync 一步用 `harness-commit.py build-sync <KEY> --commit --tag`：脚本自己 commit，commit 成功才打 done tag，commit 失败输出原因、不打 tag；返回 skip 时照样打 done tag，否则会一直停在 `sync`。done tag 已经存在、却打在 sync 之前的提交上时，它把 tag 挪到 sync 提交上。
 
 ## 9. 失败与恢复
 
@@ -280,6 +310,8 @@ marker 只在文件不存在时写，避免重跑时 `skipped_at` 变化把文�
 | worker 把子 agent 或命令放到后台后结束了本轮 | failed，DETAIL 写明是后台任务被一起结束；worktree 可能留有没提交的半成品 | `superh retry <KEY>`。lane 没有 commit 也没有 spec、工作区却不干净时，retry 会拒绝并列出 `DIRTY=`，确认不要后用 `retry <KEY> --reset` 恢复到 start tag |
 | worker 退出后还有容器挂载着 lane worktree | launch 和 retry 输出 `ORPHAN_CONTAINER=` | 确认是子 agent 留下的后 `docker stop <id>` |
 | 调度者会话结束 | 在跑的 worker 随之结束，显示为 crashed | 下次 `/super-harness:run` 自动 retry 一次 |
+| worker 自己的会话撞上 API 限流（issue #45） | rate_limited，不并进 failed；恢复时间从报错文字解析，解析不出按一小时后。一路限流不影响派发，30 分钟内两路以上撞上 weekly limit 时停派新 lane | 到点后 tick 给出 `rate-retry`，调度者执行 `superh retry --rate-limited`；weekly 先试一路，跑满 5 分钟没再撞上限再放开其余的；没到点时调度者在后台跑 `superh rate-wait` |
+| retro_gate=block 时 worker 的 Finalize 提交被钩子拦下（issue #39） | worker 回报 blocked，halt 里写 `retro_gate`；tick 认出来，不当普通 blocked 留给人 | tick 先给出 `retro-gate`（调度者跑 pipeline.md §0.A.0），兑现后给出 `regate`：`superh regate <KEY>` 存起没提交的改动、rebase 到 sprint 分支、放回改动、挪 start tag 和 baseline_revision、重新排队，worker 补上 Finalize 的提交。冲突时 halt 并列出文件 |
 | 内存吃紧，worker 被宿主回收（issue #34） | reclaimed，不并进 crashed；可用内存低于 `mem_min_available_gb` 时不再派发新 lane，launch 自己也检查（`STATUS=mem-low`、退出码 5） | 内存回来后 tick 给出 `mem-retry`，一次一路，每路最多自动 2 次。编译多的项目配 `build_slots`，让编译经过 `superh.py build-slot` |
 | 配额耗尽 | 不再派发新 lane，等在跑的结束后 halt | 额度恢复后 retry |
 | 磁盘余量低于 `disk_min_free_gb`（issue #31） | 不再派发新 lane，合流推迟；prepare / launch / integrate 自己也会检查，输出 `STATUS=disk-low`、退出码 5，lane 不动。没有 lane 在跑时执行一次 `disk_cleanup_command`（配了的话），仍不够就 halt | 腾出空间后重新执行 `/super-harness:run`，派发和合流自动恢复 |
@@ -288,7 +320,11 @@ marker 只在文件不存在时写，避免重跑时 `skipped_at` 变化把文�
 | spec 被截断（磁盘写满时只剩 0 字节或不到备份的一半） | launch 结束时输出 `WARN=`；下一次 retry 或 launch 前从 `lanes/<KEY>.spec-backup.md` 恢复，输出 `SPEC_RESTORED=`，看板也会列出 | 核对恢复后的 spec；短版本留在 `lanes/<KEY>.spec-short-*.md` |
 | 合流代码冲突 | conflict，rebase 现场保留在 lane worktree；输出 `CONFLICT_ATTEMPT=`、`CONFLICT_WITH=`、`MERGE_FIX=allowed|person` | 第一次冲突派子 agent。再次冲突时，只有上次冲突之后 sprint 分支又合入了改过这些文件的提交、总次数不超过 3 次，才再派一次；同一次 rebase 没解完的交给人（issue #33）。人工解决冲突并 `git add` 后再跑 `/super-harness:run`，tick 发现冲突文件都已解决，会把这一路送回 integrate，由它完成 `rebase --continue` |
 | 递增编号撞号（issue #35） | rebase 之前自动顺延，`RENUMBERED=`；顺延或 `sequence_renumber_command` 失败时 held（`sequence`），lane 退回顺延之前 | 手工改号（或修好命令）并 commit，重跑 `superh integrate <KEY>` |
+| rebase 时内容变了的提交没通过 `rebase_commit_check_command`（issue #45） | held（`rebase_check`），sprint 分支不动 | 在 lane 里 `git rebase -i` 修好那个提交后重跑 `superh integrate <KEY>`；接受它就加 `--accept-rebase-check` |
+| `integrate_hook_command` 失败（issue #45） | held（`hook`），lane 退回执行前，sprint 分支不动 | 修好命令或 lane 里的内容并 commit，重跑 `superh integrate <KEY>` |
+| `epic_verify_command` 没通过（issue #45） | 输出 `WARN=`，看板列出，结果写进 `epic-verify/epic-<N>.md` 交给 retro；不停止运行 | retro 的发现里处理 |
 | 子模块指针冲突（issue #36） | 配了 `submodules` 的自动合并，`SUBMODULE_MERGED=`；子模块里真有代码冲突时 `SUBMODULE_CONFLICT=`，交给子 agent；`submodule_check_command` 失败时 held（`submodule`） | 修好指针或清单并 commit，重跑 `superh integrate <KEY>` |
+| 合流后子模块 update、主线快进或推送失败（issue #40、#41） | 只告警，记进 lane 的 `submodule_warn`，tick 的 `attention` 和看板列出；检出没跟上时 `postmerge` 给出 `NEXT=submodule-update` | `superh submodule-update`；主线和推送修好原因后 `superh submodule-advance` |
 | 合流过程中调度者被打断 | lane 停在 integrating，或 ff 已完成但状态没记下 | 下次 tick 把它送回 integrate：先结束上次留下的进程组，按 §7.4 续上。被打断超过 2 次记为 held（`interrupted`） |
 | prepare 中途被打断（例如 `prepare_command` 运行时会话被关） | lane 停在 preparing | 进程还活着就显示为进行中，不动它。进程已不在时 tick 把它放回 launch 列表；prepare 先结束残留进程组，确认分支没有新提交、没有 harness tag，再清理现场重做；确认不了，或被打断超过 2 次，就记为 held |
 | integrate 因 lane 自身的问题失败（lane worktree 不干净、rebase 无法继续、lane 分支或 worktree 不见了等） | held，`hold_kind` 说明原因，sprint 分支不动 | 按看板上的接手提示处理后重跑 `superh integrate <KEY>`。sprint 分支在合流途中被移动这类可重试的失败输出 `RETRYABLE=yes`，连续 3 次才记为 held |

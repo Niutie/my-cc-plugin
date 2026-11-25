@@ -50,3 +50,7 @@ super-harness 正在把 story `{{KEY}}` 的分支 rebase 到 sprint 分支最新
 ## 返回
 
 用中文列出：每个冲突文件怎么解决的（各一行），验证命令的结果，最后附上 `git -C {{WORKTREE}} status` 的完整输出。如果停下了，第一行写 `NEEDS_PERSON: <原因>`。
+
+最后一行写结束标记，单独一行：解决完写 `SUPERH_RESULT: {{KEY}} merge-fix ok`，停下了写 `SUPERH_RESULT: {{KEY}} merge-fix blocked`，出了别的意外写 `SUPERH_RESULT: {{KEY}} merge-fix failed`。调度者把没有这一行的消息当作中途消息。
+
+你派的子 agent 一律在后台运行（传了 `run_in_background: false` 也一样）。等它出结果之前不要结束本轮，也不要写结束标记。验证命令一条跑完再跑下一条，不要同时跑两套全量测试或镜像构建。

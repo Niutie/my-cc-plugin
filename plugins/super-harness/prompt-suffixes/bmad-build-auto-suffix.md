@@ -163,3 +163,18 @@ spec Tasks 里涉及 ledger / 跨 story 文件 / 规划文档的修改，一律�
 - harness 会把这一段逐条导入调度者的决策收件箱（`superh.py spec-decisions`），问题、
   采用、备选、理由分别成为收件箱条目的字段，用户在那里批量确认或推翻。只写在 Auto
   Run Result 正文、Design Notes 或别的段落里的取舍，导入时可能漏掉。
+
+## 10. 子模块（仓库有 `.gitmodules` 时，issue #40、#41）
+
+story 要改子模块里的代码时，spec 的约束（Tasks、Never 一类的规则）按下面写，
+实现子 agent 只看 spec：
+
+- 子模块里的改动提交到本 story 自己的子模块分支，再在父仓库提交子模块指针。
+  lane 模式下 super-harness prepare 已经在子模块里切好本路分支，沿用它。
+- 不要写成无条件的「不前移子模块主线」。写成「实现和 review 过程中不快进、不合并、
+  不推送子模块主线，主线由 harness 前移」，并写明由谁前移：lane 模式
+  （`/super-harness:run`）由 integrate 合流时前移；run-inline 模式由主 agent 在
+  B4 build-sync 之后执行 `superh.py submodule-advance` 前移。这样 follow-up review
+  看到 run-inline 的主 agent 在收口时前移主线，不会把它判成违反 spec。
+- 子模块里新建的递增编号文件（数据库迁移等）照常接着最大编号往下编。`sequences` 的
+  glob 落在 `submodules` 列出的子模块里时，撞号由合流脚本在子模块里顺延并提交。

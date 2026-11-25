@@ -81,10 +81,18 @@ Behavior:
          2 = no changes, skip this commit step (only for *-fallback / *-done
              stages where empty worktree is normal)
 
-The script never runs `git commit`. The commit message is suggested but
-the actual commit is the main agent's responsibility (so HEREDOC formatting
-+ Co-Authored-By: trailer stays consistent with the git-safety protocol
-in the system prompt).
+The script never runs `git commit`, with one exception: `build-sync <key>
+--commit --tag` (issue #45) commits with SUGGEST_COMMIT_MSG and only then tags
+harness/<key>/done, so an interrupted commit can no longer leave the done tag
+on the commit before it. Extra output lines in that mode:
+         COMMITTED=<sha>                             (STATUS=ok — the sync commit)
+         TAGGED=harness/<key>/done <sha>             (tag created, or already on that commit)
+         TAG_MOVED=harness/<key>/done <old> → <new>  (an early done tag moved onto the sync commit)
+         COMMIT_OUTPUT=<line>                        (STATUS=halt — what git commit / its hook printed)
+         TAG=not-created                             (STATUS=halt — the commit failed, no tag)
+Otherwise the commit message is suggested but the actual commit is the main
+agent's responsibility (so HEREDOC formatting + Co-Authored-By: trailer stays
+consistent with the git-safety protocol in the system prompt).
 
 Exit code 1 means halt. The main agent must paste this script's stdout
 into the §3 halt template verbatim — the diagnostic lines (BLACKLIST=,
@@ -2454,6 +2462,23 @@ _STATUS_CMD = ["git", "status", "--porcelain", "-uall", "-z",
                "--no-renames", "--ignore-submodules=untracked"]
 
 
+def dirty_submodules():
+    """issue #41: checked-out submodules with uncommitted changes to tracked files
+    (modified or staged inside the submodule). Untracked files there are left out,
+    same as _STATUS_CMD's --ignore-submodules=untracked."""
+    r = run(["git", "ls-files", "--stage", "-z"])
+    out = []
+    for ent in r.stdout.split("\0") if r.returncode == 0 else []:
+        meta, _, path = ent.partition("\t")
+        parts = meta.split()
+        if len(parts) < 3 or parts[0] != "160000" or not os.path.exists(os.path.join(path, ".git")):
+            continue
+        st = run(["git", "-C", path, "status", "--porcelain", "--untracked-files=no"])
+        if st.returncode == 0 and st.stdout.strip() and path not in out:
+            out.append(path)
+    return out
+
+
 def porcelain_paths():
     """Return list of (xy, path) from `git status --porcelain -uall -z` (see _STATUS_CMD).
 
@@ -2747,7 +2772,108 @@ def check_codex_handling(key):
     out = [f"HANDLING_ROW_MALFORMED={spec_path}:{no}: {text[:200]}" for no, text in rows["malformed"]]
     if findings and len(rows["ids"]) < findings:
         out.append(f"HANDLING_ROWS={len(rows['ids'])}/{findings} (well-formed rows / codex findings)")
+    out += _codex_severity_lowered(report, spec_path)
     return out
+
+
+_SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+_HANDLING_SEV_RE = re.compile(r"^\s*-\s*\[F-(\d+)\s+(critical|high|medium|low)\b", re.I)
+
+
+def _codex_severity_lowered(report, spec_path):
+    """Issue #46: the fix round recorded codex findings one grade lower than codex
+    did (high → medium, medium → low), twice in one epic. The `[F-N <sev>]` rows
+    must copy codex's grade. F-numbers may follow the fix order rather than the
+    report order, so compare counts: for each grade, rows at or above it must be
+    at least as many as codex findings at or above it. Returns halt lines."""
+    try:
+        with open(report, "r", encoding="utf-8") as f:
+            codex = [m.group(1) for m in (_CODEX_FINDING_BULLET.match(ln) for ln in f) if m]
+        with open(spec_path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    row_sev, in_sec, fence = {}, False, False
+    for line in lines:
+        if re.match(r"^\s*(```|~~~)", line):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if m:
+            in_sec = "codex review handling" in m.group(2).lower() or (in_sec and re.search(r"\bF-\d+\b", m.group(2)) is not None)
+            continue
+        sm = _HANDLING_SEV_RE.match(line) if in_sec else None
+        if sm:
+            row_sev.setdefault(int(sm.group(1)), _SEV_RANK[sm.group(2).lower()])
+    out = []
+    for name in ("critical", "high", "medium"):
+        need = sum(1 for c in codex if _SEV_RANK[c] >= _SEV_RANK[name])
+        have = sum(1 for r in row_sev.values() if r >= _SEV_RANK[name])
+        if have < need:
+            out.append(f"HANDLING_SEVERITY_LOWERED=codex 报告里 {name} 及以上 {need} 条，处理记录里只有 {have} 条"
+                       f"（`[F-<n> <严重度>]` 照抄 codex 报告里那条的严重度，不许调低）")
+            break
+    if out:
+        out.append("CODEX_SEVERITIES=" + ", ".join(f"F-{i} {c}" for i, c in enumerate(codex, 1)))
+    return out
+
+
+def _story_status_in(text, key):
+    """Status of `key` in a sprint-status.yaml text (single-line or block entry), or None."""
+    k = re.escape(key)
+    m = re.search(rf"(?m)^[ \t]+['\"]?{k}['\"]?:[ \t]*['\"]?([A-Za-z][\w-]*)", text)
+    if m:
+        return m.group(1)
+    m = re.search(rf"(?m)^([ \t]+)['\"]?{k}['\"]?:[ \t]*(?:#.*)?\n(?:\1[ \t]+.*\n)*?\1[ \t]+status:[ \t]*['\"]?([A-Za-z][\w-]*)",
+                  text)
+    return m.group(2) if m else None
+
+
+def _story_done_at(rev, key):
+    rel = str(get_sprint_status_path())
+    root = run(["git", "rev-parse", "--show-toplevel"]).stdout.strip()
+    try:
+        rel = os.path.relpath(os.path.abspath(rel), root) if root else rel
+    except ValueError:
+        pass
+    r = run(["git", "show", f"{rev}:{rel}"])
+    return r.returncode == 0 and _story_status_in(r.stdout, key) == "done"
+
+
+def _ensure_done_tag(key, target):
+    """issue #45: put harness/<key>/done on the commit that carries the sync.
+    target = the sync commit just made, or None (build-sync had nothing to commit:
+    the first commit after an early tag whose sprint-status says done, else HEAD).
+    An existing tag already on a commit where the story is done is left alone,
+    one before it (tagged before the sync was committed) is moved forward.
+    Returns (ok, output lines)."""
+    tag = f"harness/{key}/done"
+    head = run(["git", "rev-parse", "HEAD"]).stdout.strip()
+    cur = run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"]).stdout.strip()
+    if cur and target is None and _story_done_at(cur, key):
+        return True, [f"TAGGED={tag} {cur}"]
+    if target is None:
+        target = head
+        if cur:
+            for sha in run(["git", "rev-list", "--reverse", "--first-parent", f"{cur}..HEAD"]).stdout.split():
+                if _story_done_at(sha, key):
+                    target = sha
+                    break
+    if cur == target:
+        return True, [f"TAGGED={tag} {target}"]
+    if cur:
+        if run(["git", "merge-base", "--is-ancestor", cur, target]).returncode != 0:
+            return False, [f"REASON={tag} 已经存在，指向 {cur[:12]}，不在 {target[:12]} 之前，没有挪；需要人工核对"]
+        r = run(["git", "tag", "-f", tag, target])
+        if r.returncode != 0:
+            return False, [f"REASON=挪 {tag} 失败：{r.stderr.strip()}"]
+        return True, [f"TAG_MOVED={tag} {cur} → {target}", f"TAGGED={tag} {target}"]
+    r = run(["git", "tag", tag, target])
+    if r.returncode != 0:
+        return False, [f"REASON=提交已完成，打 {tag} 失败：{r.stderr.strip()}；补打：git tag {tag} {target}"]
+    return True, [f"TAGGED={tag} {target}"]
 
 
 def main():
@@ -2769,10 +2895,22 @@ def main():
             "(--dry-run not required — review 2026-06-10 finding #75)."
         ),
     )
+    parser.add_argument("--commit", action="store_true",
+                        help="build-sync only: commit with SUGGEST_COMMIT_MSG when STATUS=ok (issue #45)")
+    parser.add_argument("--tag", action="store_true",
+                        help="build-sync only, with --commit: tag harness/<key>/done once the commit exists")
     args = parser.parse_args()
 
     key = args.key
     epic = args.epic
+    if (args.commit or args.tag) and (args.stage != "build-sync" or args.dry_run):
+        emit("STATUS=halt")
+        emit("REASON=--commit / --tag 只用于 build-sync，且不能和 --dry-run 一起用")
+        sys.exit(1)
+    if args.tag and not args.commit:
+        emit("STATUS=halt")
+        emit("REASON=--tag 要和 --commit 一起用：done tag 只打在已经提交的 sync 上")
+        sys.exit(1)
     if args.stage == "build-verify":
         sys.exit(run_build_verify(key, args.base))
     spec = STAGES[args.stage]
@@ -2799,9 +2937,21 @@ def main():
             emit("STATUS=halt")
             emit("REASON=spec 的 `### Codex Review Handling (Stage 3)` 段不合格：每条 codex finding 要有一行 "
                  "`- [F-<n> <严重度>] <短描述> — fixed|wontfix|deferred: <说明>`。格式不对的行按原意改写成这个格式"
-                 "（只改格式，不改内容），缺的 finding 补上处理记录，然后重跑 harness-commit.py 4（pipeline.md §1 B2.3 验收）")
+                 "（只改格式，不改内容），缺的 finding 补上处理记录，严重度照抄 codex 报告、不许调低，"
+                 "然后重跑 harness-commit.py 4（pipeline.md §1 B2.3 验收）")
             for ln in bad:
                 emit(ln)
+            sys.exit(1)
+        # issue #41: this script stages the gitlink only. Edits a codex fix made
+        # inside a submodule and left uncommitted there would be lost silently.
+        dirty_subs = dirty_submodules()
+        if dirty_subs:
+            emit("STATUS=halt")
+            emit("REASON=子模块里有没提交的改动。harness-commit.py 4 只能 stage 父仓库里的子模块指针，收不了子模块里的文件："
+                 "先进子模块提交（lane 模式提交到本路自己的子模块分支；不要前移子模块主线），"
+                 "然后重跑 harness-commit.py 4，它会把新的子模块指针一起 stage")
+            for p in dirty_subs:
+                emit(f"SUBMODULE_DIRTY={p}")
             sys.exit(1)
 
     if args.stage in ("6", "6-5", "6-done", "retro-fulfill") and not epic:
@@ -2995,10 +3145,21 @@ def main():
     # 1.8 — post-sync emptiness check for build-sync (nothing to sync: story
     # already done and no new deferred items). The done tag is still due.
     if not paths:
+        tag_lines = []
+        if args.tag:
+            # nothing to commit: the sync is already in history; the tag goes on it
+            ok_tag, tag_lines = _ensure_done_tag(key, None)
+            if not ok_tag:
+                emit("STATUS=halt")
+                for ln in tag_lines:
+                    emit(ln)
+                sys.exit(1)
         emit("STATUS=skip")
         emit(f"REASON=no changes after auto-sync for stage {args.stage}; skip commit")
-        if spec["suggest_tag"]:
+        if spec["suggest_tag"] and not args.tag:
             emit("SUGGEST_TAG=" + spec["suggest_tag"].format(key=key, epic=epic or ""))
+        for ln in tag_lines:
+            emit(ln)
         sys.exit(2)
 
     # 1.9 — stage 3 run after B2.3 already started (issue #17). The codex report
@@ -3230,6 +3391,31 @@ def main():
         chore_retro_re = re.compile(rf"^{re.escape(ARTIFACTS_DIR)}chore-retro-c{re.escape(epic)}-[A-Z][A-Za-z0-9-]*-[a-z0-9-]+\.md$")
         chore_retro_count = sum(1 for p in expected if chore_retro_re.match(p))
     msg = spec["commit_msg"].format(key=key, epic=epic or "", count=chore_retro_count)
+    commit_lines = []
+    if args.commit:
+        # issue #45: commit first, tag only a commit that exists. A commit that
+        # fails (hook, a crashed wrapper) leaves the changes staged and no tag,
+        # so postmerge keeps answering NEXT=sync.
+        r = run(["git", "commit", "-q", "-m", msg])
+        if r.returncode != 0:
+            emit("STATUS=halt")
+            emit(f"REASON=build-sync 的提交失败（git commit exit={r.returncode}），没有打 done tag；"
+                 "改动仍是 staged，修好原因后重跑本命令")
+            for ln in ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-40:]:
+                emit(f"COMMIT_OUTPUT={ln}")
+            emit("TAG=not-created")
+            sys.exit(1)
+        sha = run(["git", "rev-parse", "HEAD"]).stdout.strip()
+        commit_lines.append(f"COMMITTED={sha}")
+        if args.tag:
+            ok_tag, tag_lines = _ensure_done_tag(key, sha)
+            if not ok_tag:
+                emit("STATUS=halt")
+                emit(f"COMMITTED={sha}")
+                for ln in tag_lines:
+                    emit(ln)
+                sys.exit(1)
+            commit_lines += tag_lines
     emit("STATUS=ok")
     emit(f"REASON=ready to commit (stage {args.stage})")
     for action, k, v in auto_sync_log:
@@ -3250,9 +3436,11 @@ def main():
     for p in project:
         emit(f"STAGED={p}")
     emit(f"SUGGEST_COMMIT_MSG={msg}")
-    if spec["suggest_tag"]:
+    if spec["suggest_tag"] and not args.tag:
         tag_name = spec["suggest_tag"].format(key=key, epic=epic or "")
         emit(f"SUGGEST_TAG={tag_name}")
+    for ln in commit_lines:
+        emit(ln)
     if args.stage in ("6", "6-done") and epic:
         _emit_retro_verdict(epic)
     if cached_stat:

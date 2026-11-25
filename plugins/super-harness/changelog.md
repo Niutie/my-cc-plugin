@@ -4,6 +4,220 @@
 
 ---
 
+## v0.5.6 — 2026-11-25 — retro gate 每次派发前检查（#39）、子模块合流补缺（#40、#41）、子 agent 完成信号（#42）、重型命令串行（#43）、codex 跳过后的补位和补跑（#44）、合流验证和收口（#45）、内部 review 查被调用方（#46）、中文路径（#47）
+
+**retro_gate=block 只在 epic 第一次开 lane 前检查（#39）**
+
+`retro_gate: block` 时，`/super-harness:run` 原来只在某个 epic 第一次有 story 开 lane 之前跑 P§0.A.0（tick 的 `epic_start` 按 `started_epics` 过滤）。uag-duo 在 Epic 3 已经开过 lane 之后才把 gate 改成 block，之后派出的 3-3 把 B1 整条跑完，到 bmad-build-auto Finalize 提交时才被 pre-commit 钩子拦下。调度者兑现了 14 条 retro 项，再手工把 lane stash、快进到 sprint 分支、pop、解冲突、挪 `harness/<KEY>/start` 和 spec 的 `baseline_revision`、重新提交，第 2 个 worker 才接着跑 B2、B3。
+
+- tick 每次派发之前都检查（`retro_gate_plan`）：`retro_gate` 是 block 时，用 `grep_pending_dev_retro_items.sh` 查主 worktree 的 sprint-status。有未兑现的 dev 项时，要启动的 lane 不进 `launch`，放进新字段 `retro_gate_pending`，`next_action=retro-gate`，调度者先在主 worktree 跑 P§0.A.0。新 story、spec 还没提交的 queued lane、被 gate 拦在 Finalize 的 lane 都在检查范围内；spec 已经提交的 lane 不查，钩子只拦新 spec 的提交。`retro_gate` 字段给出条数和明细（`held`、`regate`、`blocked`）。warn 模式不查，`epic_start` 照旧，run.md §2 只在 warn 模式用它提示一行。
+- 兑现之后，兑现之前开的 lane 里 sprint-status 还是旧的，钩子在 lane 里照样会拦。queued lane 自己那份 sprint-status 还有未兑现项的，和被拦在 Finalize 的 lane 一起放进 `regate`，`next_action=regate`。
+- 新命令 `superh.py regate <KEY>`：在 lane worktree 里把没提交的改动存成一个 stash 式的提交（放在 `refs/superh/regate/<KEY>`，不进各 worktree 共用的 `refs/stash`），未跟踪的文件挪到状态目录；lane 分支 rebase 到 sprint 分支；`git stash apply --index` 放回改动，放不回 index 时退成不带 `--index`；然后挪 `harness/<KEY>/start` 和 spec frontmatter 的 `baseline_revision`（只改原来指向旧起点的），输出 `REBASED=`、`START_TAG_MOVED=`、`BASELINE_REVISION=`。被 gate 拦下的那一路接着重新排队（`REQUEUE=yes`），只 prepare 过的不动。rebase 冲突时退回原样、放回改动，halt 并列出 `CONFLICT_FILE=`；放回改动时冲突的，lane 已经 rebase 好，冲突标记留在文件里，用户解完 `git add` 后再跑一次 regate 做完剩下的步骤。主 worktree 还有未兑现项、lane 已过 B1（有 `built` tag）、lane 在跑时都拒绝。
+- regate 之后的下一次 worker prompt 在「本次运行的额外约定」里写明情况。pipeline.md §3.3 新增 (c)：worker 被 gate 拦在 Finalize 时回报 `blocked`，`--halt` 第一行写 `retro_gate`，不自己兑现、不 `--no-verify`；续作时 harness-state 给出 `build-verify` 而工作区不干净，先补上 Finalize 的提交再验收。tick 按 halt 里的 `retro_gate` 认出这种 lane，看板的接手一行提示先兑现再 regate。
+- pipeline.md §3.1 加一行，给 inline 模式遇到同样情况时的做法。run-inline 在 `retro_gate` 是 block 时每条新 story 之前都跑一次检测，不只跨 epic 时。
+
+**子模块 url 是本机路径时合流后 update 失败（#40）**
+
+一个项目的子模块 url 配成本机路径，git 是 2.47。git 2.38.1 起子模块命令默认拒绝 file 传输，合流后的 `git submodule update` 报 `transport 'file' not allowed`，主 worktree 的子模块停在旧提交上，`git status` 显示 ` M <子模块>`。integrate 照样返回 `STATUS=ok`，WARN 只打在输出里，tick 和看板都看不到；接下来 build-sync 和 retro 要求主 worktree 干净，是调度者手工 fetch、checkout 补上的。
+
+- 脚本自己的子模块命令只对那一条命令加 `-c protocol.file.allow=always`：合流后的 submodule update、lane 初始化子模块、从别的克隆 fetch 提交、推送子模块主线、submodule-branches 的 fetch 和删远端分支。不改用户的 git 配置。
+- update 之前先从 lane 的子模块借来它的提交（原来只有配了 `submodules` 的才借），主 worktree 里已经有这个提交就不用去 url 取。
+- 合流后 update 失败、主线没能快进、推送失败，除了 `WARN=`，还记进 lane 的 `submodule_warn`（分 update、mainline、push 三种）。tick 新增 `submodule_warn` 字段，`attention` 里加一条阶段为 `submodule-warn` 的条目，`takeover` 给出修复命令；看板多一节「子模块合流后没做完的步骤」。之后同一步成功时自动清掉；update 类的告警在检出已经对上之后不再显示。
+- `postmerge` 发现主 worktree 里子模块的检出和 index 里的指针对不上时，先给出 `NEXT=submodule-update`（harness-state 因为这处改动报 `blocked-dirty` 时也是它，不再是 `halt`），带 `SUBMODULE_STALE=<路径> <检出> <指针>`、`REASON=` 和 `FIX=`。新命令 `superh.py submodule-update` 先从还留着这个提交的 lane 借过来，再执行 update；修不好时 `STATUS=halt`、退出码 1。run.md §4 的表加了这一行，§8 加了它 halt 的处理。
+
+**worker 在子模块里直接快进共享主线（#40）**
+
+这个项目没配 `submodules`。一路 worker 在 B1 里把两个子模块提交直接快进到了 url 仓库的共享主线，这发生在合流之前。之后主 worktree 兑现 retro 项时改了子模块里同样几个文件，只能叠在那一路的提交上，否则子模块会分叉。Epic 2 也出过同样的事。worker prompt 和 build 后缀都没写这条约定。
+
+- worker prompt 加了一条，`_runtime_notes` 按子模块列出本路分支名：配了 `submodules` 的写明 prepare 已经切好、主线由 integrate 前移（配了 `push` 时一并说明推到哪里）；没配的写明本路分支名，主线在合流之后由人处理。pipeline.md §−1 (c′) 的 lane 约束也加了这一条。
+- `harness-prompt-suffix.py` 在仓库有 `.gitmodules` 时，给 build、implement、4、chore 四个阶段的后缀加一段子模块规则：只提交到本 story 自己的子模块分支，不快进、不合并、不推送共享主线，项目语境或 spec 写了直接快进的也一样。按模式写主线由谁前移：worker 环境里有 `SUPERH_WORKTREE`（launch 导出的）时写 lane 模式，由 integrate 前移；没有时写 run-inline 模式，由主 agent 在 B4 之后用 `submodule-advance` 前移，并写明 review 不要把这一步判成 finding。stage 4 的后缀还提醒先在子模块里提交。
+- `bmad-build-auto-suffix.md` 加 §10：spec 里不要写无条件的「不前移子模块主线」，写明由谁前移。
+- 仓库有 `.gitmodules` 但 `parallel.yaml` 没配 `submodules` 时，`start-run` 和 `doctor` 各输出一行 `WARN=`。run.md 开场把它转告用户，不 halt。
+
+**`sequences` 进不了子模块（#41）**
+
+数据库迁移文件在子模块里。`_sequence_files` 在父仓库跑 `git ls-tree -r`，不进 gitlink；比较本路新增和改号也只看父仓库。glob 写成子模块里的路径时永远是空的，项目只能不配 `sequences`，撞号时靠合流冲突兜底。
+
+- glob 落在 `submodules` 列出的路径下时，`_sequence_files` 取该父提交上的 gitlink，在主 worktree 或 lane 里有这个提交的子模块仓库里列文件，路径仍然写成相对父仓库的。worker prompt 里的当前最大编号也按这个算。
+- 本路新增的文件取 base 和 lane head 两个 gitlink 之间新增的；引用改写也包括本路在子模块里改过的文件。
+- 改号在 lane 的子模块里 `git mv`，先在子模块的本路分支上提交（输出 `RENUMBER_SUBMODULE_COMMIT=<路径> <提交>`），再在父仓库提交新的 gitlink，和原来一样是一个父仓库提交。之后 rebase 里的 gitlink 冲突照 #36 的做法合并。lane 的子模块没检出在本路提交上或有没提交的改动时 held（`sequence`）；失败时父仓库和子模块都退回顺延之前。
+- `sequences` 的 glob 在一个没列进 `submodules` 的子模块里时，`start-run` 和 `doctor` 输出 `WARN=`，这种情况不支持。
+
+**lane 取不到合流生成的子模块提交（#41）**
+
+integrate 用 `commit-tree` 生成的合并提交只在主 worktree 的子模块仓库里。lane 按 url 初始化子模块，sprint 分支一指向这种提交，`submodule update` 就失败。url 那边的主线也没人前移，和 sprint 分支的指针越差越远。
+
+- prepare 在 `git worktree add` 之后、`prepare_command` 之前，对 `submodules` 列出、主 worktree 里检出了的子模块执行 `git -c submodule.<name>.url=<主 worktree 的子模块 git 目录> submodule update --init`。url 只对这条命令改写，共享配置里的 url 不变。lane 的子模块是独立克隆，`origin` 指向主 worktree 的子模块仓库；没有仓库级配置的，从父仓库抄 `user.name`、`user.email`、`commit.gpgsign`。然后检出本路分支 `<branch_prefix><KEY>`，记进 lane 的 `submodule_branches`，输出 `SUBMODULE_INIT=<路径> <提交> <分支>`。失败只告警，交给 `prepare_command`。
+- 也试过 `--reference`：提交能取到，但 lane 要通过 alternates 依赖主 worktree 的对象库，那边 gc 之后 lane 可能坏掉，没有采用。
+- `submodules` 每项可以写成 `{branch: <主线>, push: <remote>, branch_prefix: <前缀>}`，0.5.5 的「路径: 主线分支」照旧可用。配置解析认了流式映射 `{a: b}` 和多一层缩进的块写法。`push` 配了时，integrate 快进主线之后把它推到这个 remote（`<提交>:refs/heads/<主线>`，不 force），成功输出 `SUBMODULE_PUSHED=`，失败记成 `push` 类告警，不 halt。
+- 这次改了 prepare 的行为：之前 lane 里的子模块由项目自己的 `prepare_command` 或 worker 初始化。`prepare_command` 里的 `git submodule update --init` 看到子模块已经在正确的提交上，不会再去 url 取。自己用 `git worktree add` 把子模块挂进 lane 的项目，需要把那一步去掉。
+
+**`submodule-branches` 看不到 url 仓库上的分支（#41）**
+
+lane 按项目约定把子模块提交推到 url 仓库的 `uag-duo/story-*` 分支，主 worktree 的子模块里只有 `origin/` 远程跟踪引用。`submodule-branches` 只找本地 `story/` 开头的分支，15 条已经并入主线的报 `MERGED_COUNT=0`，最后是手工核对后删的。
+
+- 分支前缀按子模块的 `branch_prefix` 取，留空时用 lane 分支前缀。本地分支改成按前缀字符串匹配，前缀不以 `/` 结尾也认。cleanup 删分支时也把 `<branch_prefix><KEY>` 算进候选。
+- 子模块各个 remote 上的分支（`refs/remotes/<remote>/<前缀>*`）也列出：`REMOTE_MERGED=`、`REMOTE_UNMERGED=`，计数 `REMOTE_MERGED_COUNT=`、`REMOTE_UNMERGED_COUNT=`。并入了本地主线、`<remote>/<主线>` 或 sprint 分支的 gitlink 的算已并入。`--fetch` 先刷新远程跟踪分支。
+- `--prune` 只删本地分支；删远端分支要再加 `--remote`（先 fetch，再 `git push <remote> --delete`，输出 `SUBMODULE_REMOTE_BRANCH_DELETED=`）。只写 `--remote` 不写 `--prune` 报错。
+
+**run-inline 没有子模块主线前移的步骤（#41 评论）**
+
+run-inline 没有 integrate，`submodules` 配置不生效。一个 epic 8 条 story 全程用 run-inline，每条验收后都是主 agent 手工推子模块主线。B2.3 codex 修复要改子模块时，`harness-commit.py 4` 只 stage gitlink，修复 agent 只能先自己在子模块里提交。follow-up review 还两次把主 agent 的手工前移判成违反 spec 的「不前移主线」，再逐条判为误报。
+
+- 新命令 `superh.py submodule-advance [--path <路径>] [--no-fetch]`：对 `submodules` 列出的子模块，取当前分支 HEAD 上的指针，fetch 主线所在的 remote（`push` 配的，否则主线的 upstream remote，再没有就用 origin），确认指针是 `<remote>/<主线>` 的后代，快进本地主线，配了 `push` 时推过去。输出 `SUBMODULE_MAINLINE=`、`SUBMODULE_MAINLINE_SAME=`、`SUBMODULE_PUSHED=`。不是后代、本地主线分叉时 `STATUS=halt`、退出码 1，什么都不动；推送失败是 `STATUS=warn`。lane 模式下推送失败之后，人修好原因也用它补推。放进 superh.py 而不是 harness-commit.py，因为配置在 parallel.yaml，run-inline 也已经在调 superh.py（spec-decisions）。
+- pipeline.md B4 在打 done tag 之后加了这一步（inline 模式、配了 `submodules` 时），写明各个 STATUS 怎么处理；run-inline.md 加了一段说明。
+- `harness-commit.py 4` 发现子模块里有已跟踪文件改了、没提交时，输出 `SUBMODULE_DIRTY=<路径>` 并 `STATUS=halt`，`REASON=` 提示先在子模块里提交再重跑。子模块里只有未跟踪文件的不算，和 0.3.1 起 `--ignore-submodules=untracked` 的处理一致。pipeline.md B2.3 写了这种 halt 怎么接着走。
+- build 后缀里「不前移主线」那句按模式区分，见上面 #40 一节。
+
+**子 agent 一律在后台运行，完成信号改看结束标记和产物（#42）**
+
+pipeline.md §−1 (a) 原来假定：每次 Agent 调用传 `run_in_background: false`，子 agent 就同步运行，它返回的那条消息就是完成信号。当前的 Claude Code 里这个参数不起作用，调用立即返回 `Async agent launched`，结果要等完成通知。uag-duo Epic 6 的 11 条 story 里，build agent 在等自己派的子 agent 或全量测试时先结束了本轮，主会话收到 `status: completed`、正文却是「Waiting for the full test run」「Waiting.」的通知，一条 story 2 到 5 次，6.10 连着 6 次。6.5 的 build agent 发来「finished」时 spec 还是 `in-progress`，工作区有未提交的实现改动，随后实现子 agent 的完成通知送到了主会话（#20 的情形）。pipeline 没写这种通知该怎么认。
+
+- 新的结束标记：子 agent 最终消息的最后一行写 `SUPERH_RESULT: <对象> <阶段> <ok|blocked|failed>`。对象是 story key（retro 和残余处理是 `epic-<N>`，retro 行动项兑现是行动项编号）；阶段取 `build`、`implement`、`codex-fix`、`retro`、`chore`、`merge-fix`，旧流水线的 `1`、`2`、`3`、`5` 照写 stage 号。
+- pipeline.md §−1 (a) 重写。完成信号是两条同时满足：通知最后一行是结束标记，并且该阶段的验收通过（`build-verify`、各阶段的验收产物、`harness-state.py --json` 的 `spec_status` 和 `next_action_code`）。没有标记的通知是中途通知，不验收、不推进、不重派。状态是 failed / killed 或正文只有运行时错误的，按子 agent 已退出处理，去跑验收；正文第一行是额度报错的，走原来的配额判定。半小时以上没动静时用 SendMessage 问进度；问过仍然没有标记、而验收已经能过时，再让它核对一次，第二次还没有就按产物验收，回报里写一行。`run_in_background: false` 照传，不再作为前提。
+- 送错对象的通知：description 不是自己派出的任何一个，就是孙 agent 的通知。用 SendMessage 原文转给派它的子 agent，description 以 story key 开头的转给这条 story 在跑的那个，认不出的转给正在等的那个（inline 和 lane 模式同一时间只有一条 story）。后缀要求子 agent 派子 agent 时 description 以 story key 开头。§0.A.0 的兑现 dispatch 补上 description `Retro fulfill <CODE> epic-<EPIC>`。
+- `harness-prompt-suffix.py` 每个 stage 都多了「结束标记和后台子 agent」一节：结束时最后一行写标记，还在等时不写、不结束本轮；派出的子 agent 在后台运行，等的时候用前台 Bash 循环（每次两三分钟）查产物，不许前台 `sleep` 的环境在 `python3 -c` 里轮询，后台 Bash 和 Monitor 不算等；完成通知没有标记或产物没落地就是中途通知；#20 的按产物继续和转发规则也挪进这一节。build 后缀调度契约第 2 条原来要求「同步阻塞调用」，改成指向这一节；返回报告第 5 项是结束标记。
+- `prompts/worker.md`「同步等待」一节改写：子 agent 一律后台运行，拿到带标记的完成通知（或产物到终态）之前不结束本轮；回报前用 `build-verify` 和 `harness-state.py` 核对，spec 还是 `in-progress`、工作区有未提交改动、子 agent 没给标记时接着等。
+- `prompts/merge-fix.md` 要求最后一行写 `SUPERH_RESULT: <KEY> merge-fix ...`。run.md §3、run-inline.md 开头、codex-catchup.md §4.5 去掉「前台 Agent」「同步」的说法，改成按结束标记等。
+- `superh.py launch`：worker 没回报就退出时，记下当时 spec 的 status 和未提交改动数（proc 记录的 `exit_state`），输出 `EXIT_STATE=spec_status=<status|-> dirty=<n>`。spec 在 draft 到 in-review 之间、工作区有未提交改动、又不是 #16 的后台启动时，`DETAIL=` 写「worker 退出时 spec 还是 in-progress、工作区有 N 个未提交的改动，多半是它派的子 agent 还没做完、它就结束了本轮」，并说明 retry 会按 harness-state 续作、不用 `--reset`。阶段仍是 `failed`，retry 规则不变。
+- `release_check.sh` 没有检查这些字样，不用改。
+
+**build 阶段自己叠起多套全量测试和镜像构建（#43）**
+
+uag-duo Epic 4（4 核机器）留下 14 条负载抖动记录，1 分钟 load average 在 7.8 到 22.7 之间。spec 里记下的当时情况，一半左右的负载来自流水线自己：4.1 全量测试时同机在构建镜像、跑前端测试；4.3 `go test ./...` 时 web 全量测试在并行跑；4.7 `npm test` 时 `dev/up.sh` 在构建镜像；4.8 control-plane 全量测试时前端子 agent 在跑 vitest。
+
+- `harness-prompt-suffix.py` 给 build、implement、`4`、`chore` 和旧流水线的 `2` 加一节「全量测试和镜像构建一次只跑一套」：`go test ./...`、vitest / jest 全量、`cargo test --workspace`、`docker build`、`dev/up.sh` 这类命令按 `verification_commands` 的顺序一条跑完再跑下一条，不用 `&`、后台 Bash 或几个子 agent 同时跑；派出的子 agent 也遵守；子 agent 跑全量测试时，派它的一方不同时跑另一套。单个用例的定向测试不受限制。配了 `build_slots` 时多一句：令牌只管几路 lane 之间，同一路里仍然一次一套。
+- `superh.py flaky` 记录时扫 `/proc`，取工作目录在主 worktree、未收口的 lane worktree 或 `worktree_root` 下的进程，去掉 shell 包装（交互 shell、`bash -c`）、claude 进程和 superh.py 自己，同一命令的几个进程合并，按累计 CPU 时间取前 5 条，不到 1 秒的不记。编译令牌的占用者排在前面。结果存进 flaky 记录的 `concurrent` 字段，每条带位置（lane key 或 `main`）和命令，输出 `CONCURRENT=<位置>: <命令>（CPU <n>s）` 或 `（编译令牌）`，没有就是 `CONCURRENT=none`。读不到 `/proc`（macOS）而且没有令牌占用者时字段为 null，输出 `CONCURRENT=unavailable`。环境变量 `SUPERH_PROC_ROOT` 可以换掉 `/proc`，测试用。
+- 合流写进 spec 的「负载抖动记录」表多一列「本流水线同时在跑」，字段为 null 时这一格留空，空列表写「无」。`flaky --list` 也列出来。
+- pipeline.md「测试由谁负责」一节写明串行规则和 `concurrent` 字段，后缀的负载抖动一节提醒在 spec 验证记录里写上 `CONCURRENT=` 列出的命令。
+
+**codex 超时被跳过，跳过之后没有补位（#44）**
+
+uag-duo 的 Epic 5 里，5.4 到 5.7 四条 story 的 codex review 连续超时，570 秒的时限来自 `run_codex_review.sh` 的默认值，定这个数只是为了不超过前台 Bash 调用的 600 秒上限。三个 marker 的 remediation 都写着 codex 先去加载 `.agents/skills/` 下的 BMad review skill，再看 diff。同一天用 codex-catchup 补跑，四条都跑通了，找到 2 条 high、5 条 medium。跳过之后 follow-up review 照旧按 bmad-build-auto 首轮的判断决定做不做，5.4、5.5、5.7 只有一轮内部 review。另一个项目（3 路并行）的 14.5、15.5 也是超时跳过，那一路没做 follow-up，epic retro 在补跑之前就跑完了，补跑找出的 high 有一条是计费事件可能被丢掉。Epic 6 的 6.3 补跑了两次都没救回来：第二次放宽到 1800 秒、放后台，codex 重连 5 次之后再没有输出，被杀时已经抓到一条 assistant 中间消息，报告却是空的。
+
+- codex 的提示里写明不要加载或调用仓库里的 skill（`.agents/skills/`、`.claude/skills/`、`_bmad/` 下的工作流），直接读 diff 和相关源码。
+- `run_codex_review.sh` 区分两种超时。stdout 和 stderr 连续 `CODEX_STALL_MIN` 分钟（默认 5，0 关闭；测试用 `CODEX_STALL_SEC`）没有新输出时当场结束，报 `CODEX_STATUS: timeout`、`CODEX_REASON=stalled`，另给 `CODEX_SILENT_SEC=`；一直有输出、只是到了时限的仍是 `CODEX_REASON=timeout`。marker 的 reason 多了 `stalled` 这个值。
+- 超时或卡住时，把 codex 已经给出的东西摘进 `RAW_DIR/partial.md`，输出 `PARTIAL_FILE=`：codex-companion job 日志里完整的 assistant 消息、review 输出和推理摘要（按 codex-companion `lib/state.mjs` 的规则找到这次运行的日志），stderr 的进度行（只有前 96 个字），stdout 里已有的 finding。同时复制一份到 `.git/super-harness/codex-partial/<KEY>-<时间>.md`，输出 `PARTIAL_SAVED=`，`RAW_DIR` 在 `$TMPDIR` 下，重启可能就没了。什么都没摘到时不输出这两行。
+- 新参数 `--detach`：在自己的会话里（`setsid`，没有就 `nohup`）跑 review，立即返回 `CODEX_STATUS: started` 和 `CODEX_JOB=`，退出码 3。`--wait-job <CODEX_JOB> [--max-wait <秒>]` 等它，每次最多 540 秒，跑完时原样输出那次运行的结果和退出码，没跑完输出 `CODEX_STATUS: running`、`ELAPSED_SEC=`、`LAST_PROGRESS=`，退出码 3。没有依赖 Bash 的 `run_in_background`：lane 的 worker 是 headless 的 `claude -p`，一结束本轮，后台任务会被一起结束。
+- pipeline.md B2.2：`timeout`（`timeout` 或 `stalled`），或者 Bash 调用被工具超时打断，先用 `--detach --timeout 1500` 重跑一次，再反复 `--wait-job` 拿结果；仍是超时才走 B2.1 写 marker。只重试一次，inline 和 lane 模式都这样做，quota、auth、unavailable 不重试。表格和 B2.1 的触发来源跟着改。B2.2 输出过 `PARTIAL_SAVED=` 的，inline 模式写 marker 时加一个 `partial_file` 字段。
+- codex 被跳过时 B3 follow-up review 必跑，不看 `FOLLOWUP_RECOMMENDED`。B3 的 intent 接上新的一段「codex 补位」：读新文件 `prompts/codex-standin-review.md`，在 step-04 的各 review 层之外多起一路对抗 reviewer，和其它层一起进 triage。这路 reviewer 的提示参照 codex 的 adversarial-review 提示和 uag-duo epic-5 retro E9 的做法：攻击面清单里补了这几个 epic 实际漏掉的几类（按旧快照整包写回、范围字段、保护机制的信号被前面的检查挡掉、计费事件丢失、敏感字段明文），要求读被调用接口的实现，codex 留下的中间结果（`PARTIAL_SAVED=`）先逐条核实。
+- `harness-state.py`：B1 验收 `CODEX_LAYER_SKIPPED=true` 的 story（从 spec 读得出来，续作时也知道）路由到 `followup`，`next_action` 写明要加补位 reviewer。新字段 `codex_skip_followup`。B2 跳过的 marker 要到 B4 第 0 步才写，路由不看 marker，由 pipeline.md 和下面 report 的检查管。
+- `superh.py report`：带 `--codex-skip-reason` 回报 `ready`、却没有 `harness/<KEY>/followup` tag 时拒收，`STATUS=error`，退出码 1，提示先跑 B3。worker.md 的 `ready` 说明跟着改。
+- 新查询 `harness-state.py --codex-skipped [--epic N]`：每条没补跑的 marker 一行 `CODEX_SKIPPED=<key> reason= skipped_at=`，然后 `CODEX_SKIPPED_COUNT=`；带 `--epic` 时再给 `CONSECUTIVE=<k1>,<k2>`（这个 epic 按 sprint-status 顺序相邻、都被跳过的两条，没做完的 story 不算在内）；最后 `GATE=warn|block`。
+- 新配置 `harness-project-config.yaml` 的 `codex_skip_gate: warn | block`，放在 `retro_gate` 下面，默认 `warn`。pipeline.md 阶段 ⑥ 开头加「codex 补跑门」，在「两本账先对齐」之前做（codex-catchup 要求工作区干净）：这个 epic 还有没补跑的，`warn` 告诉用户一行并在 retro prompt 里注明这些 story 没有外部 review；`block` 先用 Skill 调 `super-harness:codex-catchup --epic <N>`，补不上就 halt，不跑 retro。§3 和 §3.1 加了对应的 halt 行，run.md §5 和 §8 也写明了。
+- 同一 epic 相邻两条都被跳过时先补跑：inline 模式在 B4 之后查 `CONSECUTIVE=`，调度模式在 run.md §4 收口之后看 tick 的 `codex_skipped.consecutive`，等没有合流占着主 worktree 时跑 codex-catchup。补跑自己 halt 时只提示一行，接着往下走，留给 retro 前的补跑门。
+- `superh.py` 的看板在「需要你处理」一栏列出没补跑的 marker（`[codex 未补跑] <KEY>  reason=  skipped_at=`），附补跑命令；相邻两条都跳过的另起一行。tick 新字段 `codex_skipped`：`items`（key、epic、reason、skipped_at）和 `consecutive`（epic 和相邻的两条）。
+- codex-catchup 新参数 `--epic <N>` 只补一个 epic，`--split <n>` 按路径分批。分批由 `run_codex_review.sh --split-plan <n>` 算：改动的路径按顶层目录分组，几个小组拼成一批，一个目录超过 n 个文件就单独切。批次放在 `.git/super-harness/codex-catchup/<KEY>/`，每批用新参数 `--paths-file` 跑一次（codex 的提示里列出这批路径，frontmatter 多一行 `paths:`），`--merge-batches` 合成一份 `<KEY>.codex-review.md`（frontmatter 多一行 `batches:`，finding 数是各批之和）。catchup 中途 halt 后再跑，已经跑完的批次不重跑；窗口或 n 变了就清掉旧批次。catchup 的单次 review 也按 B2.2 先重试一次，halt 模板写出 `PARTIAL_SAVED=` 的路径，没分批而超时的建议加 `--split 20`。
+- README 补了超时重试、补位 review、`--split` 和 `codex_skip_gate`；update.md 的升级提示加了 `codex_skip_gate`。
+- 升级前已经合入的 lane，codex 层在 bmad-build-auto 里被跳过、当时没做 follow-up 的，harness-state 现在给 `followup`。合入之后已经补不了 B3，`postmerge` 对这种 lane 给 `NEXT=sync` 并输出 `WARN=… 没有做 follow-up review`，照常收口，提示之后跑 codex-catchup，不停成 halt。
+
+**内部 review 判不出后端契约问题（#46）**
+
+uag-duo 的 Epic 6 大多是 API 网关的前端页面。bmad-build-auto 的内部 review 一共报了 401 条，0 条 high，判 false 的 77 条；codex 审了其中 10 条 story，报了 43 条，high 22 条，逐条核实都成立。至少 8 条 codex 的 high 或 medium，内部 review 摸到过，却判成了 low reject 或 false。典型是 6.2 的 F-1：blind 层报了组织范围的请求不带 `org_id`，triage 以 `resolveCountScope` 只看 `PlatformScope` 为由判 `[false] [reject]`，intent 层还补了一条用例把这个错误的请求形状钉住；codex 的依据是同一调用链上 `resolveReadOrgScope` 对这种会话返回全平台。毛病出在前端调用的后端接口怎么实现，内部 review 只看 diff，diff 里没有后端代码。另外台账导入 codex finding 时两次把严重度调低了一级。
+
+- build 后缀（B1、B3 共用）新加一段「review 里的跨模块调用」，给跑 bmad-build-auto 的 agent，step-04 的 review 和 triage 都由它执行：
+  - 启动 edge-case-hunter、verification-gap 和项目自己加的 review 层时，在 prompt 末尾接上一段：diff 调用了别的模块的接口时，读被调用接口的实现，看请求形状、取数和判权限的范围、副作用、失败时的返回，引用被调用方的文件和行号。blind-hunter 按设计只看 diff，不加。triage 核实这类 finding 时，自己也要读被调用方。
+  - triage 判 `false`，或者以「被调用方会处理」之类的理由 reject 时，证据要写出被调用方代码的文件和行号；写不出就判 `maybe-false`，按 step-04 的规则走 defer。
+  - 被判 `false` 的 finding 不补测试用例去钉住当前的实现形状。
+- codex 的提示里也加了一句：diff 调用别的模块的接口时，读被调用接口的实现再下结论。
+- pipeline.md B2.3 修复 agent 的 prompt：`F-<n>` 按 finding 在报告里的顺序编号，`[F-<n> <严重度>]` 照抄 codex 报告里的严重度，不许调低，觉得判重了就在说明里写理由；立 FU 时一句话描述开头写 `codex <严重度>：`。判 wontfix 的理由落在别的模块上时要引用被调用方的文件和行号，引用不出来就不能判 wontfix。
+- `harness-commit.py 4` 提交前多查一项：按严重度从高往低，处理记录里不低于某一级的条数少于 codex 报告里的条数，就是被调低了，输出 `HANDLING_SEVERITY_LOWERED=` 和按报告顺序列出的 `CODEX_SEVERITIES=`，`STATUS=halt`。比的是条数，不是逐条对编号，修复 agent 按处理顺序编号的旧 spec 也不会被误拦。台账的严重度映射没有脚本参与（FU schema 没有严重度字段，`build-sync` 导入的是 bmad-build-auto 的 `deferred:`，不经手 codex finding），所以只在这一步拦。
+
+**没 rebase 的 lane 合流时不跑 verify_command（#45 第 1 节）**
+
+`_run_verify` 在 lane 没被 rebase 时直接返回 `skipped-not-rebased`，理由是这一路的树 B1 已经验过。可 B1 的验证经常没跑完：磁盘不够、共用的编译目录在编译中途被挪走，worker 照样回报 ready，只在 spec 里写明哪些测试没跑。Epic 14 的 5 个 story 是一条依赖链，一路串行、都没 rebase，五次合流都是 `VERIFY=skipped-not-rebased`，网关 crate 的全量集成测试五路都没跑完，只能留给 retro。
+
+- `parallel.yaml` 新增 `verify_when: rebased | always`，默认 `rebased`，和原来一样。`always` 时没 rebase 的 lane 合流也跑 `verify_command`。
+- `superh.py report` 新增 `--verify incomplete` 和 `--note "<没跑的测试>"`（也可以写 `--verify-note`），记进 `lanes/<KEY>.result.json`。integrate 把它抄进 lane 的 `worker_verify`。带了的 lane 不论 rebase 与否都跑 `verify_command`，失败照常 held。worker.md 的回报一节写明了什么时候带：B1 到 B3 里有该跑的测试没跑完。
+- `integrate_hook_command`（见第 5 节）改动了 lane 时也跑 `verify_command`。
+- 跑了的输出 `VERIFY_REASON=rebased|always|worker-incomplete|hook-changed`。合流验证的结果记在 lane 的 `verify_result`。
+- worker 说没跑完、又没配 `verify_command` 时，integrate 输出 `WARN=worker 回报 B1 的验证没跑完...`。
+- 看板：ready 还没合流的这种 lane，在它那一行后面标「验证没跑完：<note>」。合入之后，新的一栏「合流时留下的问题」列出这一路和补跑的结果，直到这个 epic 的 retro done。
+- `parallel.yaml` 新增 `epic_verify_command` 和 `epic_verify_timeout_sec`（默认 3600）。一个 epic 的最后一路收口之后、retro 之前，tick 先给出 `next_action=epic-verify`（tick 的 `epic_verify` 字段：`due` 和 `running`），调度者在后台执行新命令 `superh.py epic-verify <N>`。它在主 worktree 的 sprint 分支上跑一次，配了 `build_slots` 时也拿一个编译令牌，跑的时候 tick 不给出 integrate、收口和 retro。环境变量 `SUPERH_EPIC`、`SUPERH_EPIC_KEYS`、`SUPERH_SPRINT_HEAD`、`SUPERH_MAIN_ROOT`。
+- 结果写进 `.git/super-harness/epic-verify/epic-<N>.md`：命令、结果、输出的末尾，以及这个 epic 各路的合流记录（合流验证结果、worker 说没跑完的验证、rebase 时内容变了的提交、钩子是否改过 lane）。输出 `EPIC_VERIFY=passed|failed|timeout|env-failed|interrupted` 和 `EPIC_VERIFY_FILE=`。没通过只输出 `WARN=`，看板列出，不停止运行。进行中的标记记在 `epic_verify.json`，被打断后重跑，超过 2 次记为 `interrupted`，不再挡 retro。同一个 epic 第二次执行只输出结果文件（`STATUS=skip`）。
+- `epic-verify <N> --notes-only` 不跑命令，只写合流记录。run.md §5 规定 retro 之前执行它，把 `EPIC_VERIFY_FILE=` 附在 retro 的 prompt 里；`bmad-retrospective-suffix.md` 新增「并行运行的合流记录」一节，说明怎么读这个文件。
+
+**冲突在 rebase 里解决，改动落进被改写的 story 提交（#45 第 2 节）**
+
+合流冲突子 agent 在 rebase 停下的地方解冲突，`rebase --continue` 之后这些改动成了被改写的 story 提交的一部分，单独的 `fix(<KEY>): resolve merge ...` 只装 rebase 结束后的修补。Epic 13 留下了编不过的中间提交；Epic 15 有一处把 15.2 用的函数换成了 15.3 的实现，看 fix 提交发现不了，retro 拿 `git range-diff` 对比旧提交才找到。#25 的对应表能找到旧提交，但看不出哪些提交在 rebase 时变了。按 issue 的第 2 种建议做，冲突解决的方式不变。
+
+- integrate 在 rebase 之后逐对比较新旧提交（#25 的配对）的改动行：取 `git diff-tree -p -U0`，去掉 `index` 行和 hunk 头的行号再比，干净重放到新基线的提交比较结果相同。integrate 自己消解的账本（`sprint-status.yaml`、`epic-<N>-context.md`、`deferred-work.md`）和 `submodules` 里的子模块指针不参加比较，否则几乎每一路都会被标出来。
+- 内容变了的记进 lane 的 `rewritten_changed: [{old, new, subject}]`，输出 `REBASE_CHANGED=<n>` 和每个提交一行 `REBASE_CHANGED_COMMIT=<旧> → <新> <说明>`。没有 rebase 的 lane 不输出。
+- spec 末尾的提交对应表在有这种提交时多一列「rebase 时内容」，标「变了」，表上方写明个数和对比命令 `git range-diff <旧>~1..<旧> <新>~1..<新>`。没有时表还是原来的三列。
+- 看板的「合流时留下的问题」一栏列出「rebase 时改了 N 个提交」，直到这个 epic 的 retro done。epic-verify 的结果文件也列出这些提交。
+- `parallel.yaml` 新增 `rebase_commit_check_command`：对每个内容变了的提交，用 `git worktree add --detach` 在 `worktree_root/.rebase-check-<KEY>` 检出它，在里面执行一次，跑完删掉。环境变量 `SUPERH_COMMIT`、`SUPERH_OLD_COMMIT`、`SUPERH_COMMIT_FILES`、`SUPERH_CHECK_WORKTREE` 和常用的三个。失败时这一路 held（新的 `hold_kind=rebase_check`），输出 `REBASE_CHECK_COMMIT=` 和 `REBASE_CHECK_OUTPUT<<` 段，sprint 分支不动。通过的输出 `REBASE_CHECK=<新> ok`，记在 lane 的 `rebase_checked`，重跑时不再检查。
+- 人决定接受那个中间提交时，执行 `superh.py integrate <KEY> --accept-rebase-check`（新参数），输出 `REBASE_CHECK=<新> accepted`。看板的接手提示写了两条路：`git rebase -i` 修好那个提交，或者加这个参数。
+
+**文档内容里的全局编号（#45 第 5 节）**
+
+规格文档里有几类全局递增的编号（`IM-nnn`、`Qnnn`、`KD-nnn`），并行的 lane 各自找「下一个号」，看到的是同一个。Epic 13 里 Q123 被两路各用了一次，IM 撞了两次，合流时人工改号。#35 的 `sequences` 只管文件名里的编号，用不上。项目现在靠调度者记得在合流后、build-sync 前换成终号。
+
+- `parallel.yaml` 新增 `integrate_hook_command`。每次合流都在 lane worktree 里执行：rebase 之后（没 rebase、直接 ff 的 lane 也执行），build-verify 和 `verify_command` 之前。环境变量 `SUPERH_SPRINT_HEAD`（sprint 分支 head）、`SUPERH_LANE_BASE`（本路提交在 sprint 分支上的起点）、`SUPERH_PREPARE_BASE`（开 lane 时的 sprint 提交）、`SUPERH_REBASED`、`SUPERH_SPRINT_BRANCH`、`SUPERH_BRANCH` 和常用的三个。超时用 `hook_timeout_sec`。
+- 命令留下的改动作为 lane 上的一个提交 `chore(<KEY>): integrate hook`，命令自己提交也可以。输出 `INTEGRATE_HOOK=ok|changed|failed`，有提交时另有 `INTEGRATE_HOOK_COMMIT=`。改动了 lane 时 `verify_command` 一定会跑。
+- 失败、超时、把 HEAD 挪到不是后代的提交、改动提交不了时，lane 退回执行前（`reset --hard` 加 `clean -fd`），held（新的 `hold_kind=hook`），输出 `HOOK_OUTPUT<<` 段，sprint 分支不动。重跑 integrate 时命令会再执行一次，模板里写明了它要能重复执行。
+
+**sync 被打断后 done tag 照打（#45 第 3 节）**
+
+run.md §4 原来让调度者在 build-sync 返回 ok 时 commit，然后打 done tag。Epic 14 收口 14.4 时 Bash 里的包装命令崩了，sync 的 commit 没成，done tag 却已经打在 follow-up 提交上，sync 提交是后来补的、排在 tag 后面。`cmd_postmerge` 只要 done tag 在就给 `NEXT=finish`，这一路被当成已经收口。
+
+- `harness-commit.py build-sync <KEY>` 加 `--commit --tag`（只用于 build-sync，`--tag` 要和 `--commit` 一起用，不能和 `--dry-run` 一起用）。stage 之后脚本自己用 `SUGGEST_COMMIT_MSG` commit，成功才打 `harness/<KEY>/done`，输出 `COMMITTED=`、`TAGGED=`。commit 失败时 `STATUS=halt`，`COMMIT_OUTPUT=` 是 git 和钩子的输出，`TAG=not-created`，改动仍是 staged，退出码 1。没有要提交的（`STATUS=skip`）照样打 tag。
+- done tag 已经存在、tag 所在提交里 sprint-status 的这条 story 不是 done 时，脚本把 tag 挪到 sync 提交上，输出 `TAG_MOVED=`；sync 已经在历史里、只是排在 tag 后面的（就是 D676 的情况），挪到第一个让这条 story 变成 done 的提交上。tag 指向的提交不在当前分支上时不动，halt。
+- `postmerge` 看到 done tag 时核对 tag 所在提交里 sprint-status 的这条 story：不是 done 就给 `NEXT=sync`，并输出 `WARN=done tag 打早了`。调度者照常执行 sync 那一步，脚本补上 sync 并挪 tag。
+- run.md §4 的 sync 一行、pipeline.md B4 改用这条命令，调度者和 inline 主 agent 不再自己 commit、打 tag。
+- codex-catchup 取 `STAGE3_HEAD` 时先看 done tag。核对过：tag 打早了只会让窗口终点停在 follow-up 提交上，sync 提交只改 sprint-status 和 deferred-work，review 的代码 diff 一样，所以没改 codex-catchup。
+
+**worker 因 API 限流退出，记成 failed（#45 第 4 节）**
+
+Epic 13 有四次 worker 因为限流退出，stream 日志最后的 `result` 事件都是 `api_error_status: 429`，文字里带着恢复时间。四次都记成 failed，调度者每次都去日志里找原因和时间。13.4 撞上 weekly limit 后调度者先停了派发，一个多小时后发现另外两路照常在跑，又改回来。
+
+- 新的 lane 阶段 `rate_limited`（看板上是「限流」）。worker 没有回报，并且最后的 `result` 事件是 `api_error_status: 429`，或文字里有 `hit your weekly limit`（以及 `hit your limit` 这类账号用量上限）、`temporarily limiting requests`；`is_error` 为真时 `API Error` 带 rate limit、429 的也算。只有 `rate limit` 字样、不是错误的不算，story 本身可能就在做限流。判定排在 `disk_full`、`reclaimed` 之前。launch 进程没了、只剩 stream 日志的，从日志末尾找 `result` 事件；旧版本 launch 记下的 `result_text` 也认。
+- 恢复时间用 zoneinfo 解析两种写法：`resets Nov 19, 1am (Asia/Singapore)`（没写年份，取离现在最近的那一年；只写钟点的取下一个这个钟点）和 `Retry after 2026-11-18 11:00:02 (Asia/Singapore)`。时区名认不出时按本机时区。解析不出或时间已过，按一小时后。种类分 `weekly`（账号用量上限）和 `server`（服务端限流，以及只有 429 没有说明的）。launch 把它们写进 lane 的 `rate_limit_until`、`rate_limit_kind`、`rate_limited_at`，输出 `STAGE=rate_limited`、`RATE_LIMIT=`、`RATE_LIMIT_UNTIL=`。看板写「限流，<时间> 后可续跑」，接手一行写到点后怎么续。
+- 到点后 tick 的 `rate_retry` 给出可以重排的，`next_action=rate-retry`，调度者执行新参数 `superh.py retry --rate-limited`。server 类到点的都重排。weekly 类先只重排最早撞上的一路（`rate_probe`，retry 输出 `RATE_PROBE=`），这一路启动后跑满 5 分钟没再撞上限（或者 5 分钟内退出了、但不是因为限流），其余的才放进 `rate_retry`；试跑期间在 `rate_probe_warmup` 里。后撞上 weekly limit 的一路的恢复时间，也算到更早撞上的几路头上。
+- 一路限流不影响派发。30 分钟内有两路以上撞上 weekly limit 时 `rate_hold` 为真，tick 不派发新 lane，queued 里只放已经按限流重排的；试跑那一路通过、其余的放开之后恢复。
+- 有限流的 lane 还没到点、又没别的事可做时，tick 给出 `next_action=rate-wait`。调度者在后台执行新命令 `superh.py rate-wait`，有 lane 可以重排时退出（`RATE_RETRY=`），最多等一小时（`STATUS=timeout`）；同时只跑一个，第二个输出 `STATUS=busy`。机制和 `mem-wait` 一样，状态记在 `rate.json`。
+- tick 的新字段：`rate_limited`、`rate_limit`（每一路的种类、恢复时间、撞上的时间）、`rate_retry`、`rate_probe`、`rate_probe_warmup`、`rate_hold`、`rate_next_at`。run.md 新增 §6.8，worker.md 说明 worker 自己撞上限流时不用处理。
+
+**中文 spec 路径被 git 转义，reopen 认不出 spec（#47）**
+
+`2-8-about-页` 这一路 B1 停下后 worker 调 `superh.py reopen`，`git status --porcelain` 把 spec 显示成 `"_bmad-output/implementation-artifacts/spec-2-8-about-\351\241\265.md"`。`_porcelain_path` 只去掉引号、不还原八进制转义，spec 没被认出来，当成了别的未提交改动。
+
+- `superh.py` 的 `git()` 统一加 `-c core.quotePath=false`，status、diff、ls-files 输出的中文路径都是原样 UTF-8。`_porcelain_path` 再加一层兜底：拿到带引号的路径时按 C 风格转义还原（八进制、`\t`、`\"` 等），改名行 `"a" -> "b"` 取后一个。
+- 检查过其他解析 git 路径输出的地方：`harness-commit.py`、`harness-state.py` 的 `run()` 早就注入了 `core.quotepath=false`（`harness-commit.py` 的 status 还用 `-z`），pre-commit 钩子也一样；`sprint-status.py`、`harness_spec.py` 不调 git；`scripts/*.sh` 里只有 `collect_issue_context.sh` 数 `git status --porcelain` 的行数，不解析路径。这些都没改。
+- issue 里建议 spec 文件名统一改用 ASCII slug，没有采纳。story key 照抄进 spec 文件名是 BMad 的约定（bmad-build-auto 按 key 推 slug，pipeline.md B1 也要求照抄、不转写），harness 别处按 key 找 spec、认跨 story 文件也依赖这一点；出问题的是路径解析，修了解析就够了。
+
+**#45 第 1、2、5 节改到的文档**
+
+- `commands/run.md`：§1 的 next_action 表加 `epic-verify`；§3 写明合流验证什么时候跑，新增的信息行和两种 `HOLD_KIND`；§5 加第 0 步 epic 验证，retro 前执行 `epic-verify <N> --notes-only` 并把结果文件附在 retro 的 prompt 里。
+- `architecture-parallel.md`：状态文件表、held 的原因、tick 优先级、§7.5（合流验证门和 epic 验证）、§7.6（rebase 时内容变了的提交）、新 §7.10 合流钩子、§9 失败与恢复。
+- `templates/parallel.yaml`、`prompts/worker.md`、`prompt-suffixes/bmad-retrospective-suffix.md`。
+
+**升级时要注意**
+
+- 升级之后在各项目里跑一次 `/super-harness:update`，重新投递 prompt 后缀、worker prompt 和新增的 `prompts/codex-standin-review.md`。子 agent 的结束标记（#42）、跨模块 review（#46）、子模块和重型命令的规则都在后缀里，不重新投递就不生效。
+- 配了 `submodules` 的项目：prepare 现在自己在 lane 里初始化这些子模块，在 `prepare_command` 之前执行。`prepare_command` 里用 `git worktree add` 挂子模块的，要把这一步删掉；只写了 `git submodule update --init` 的不受影响。
+- codex 层在 bmad-build-auto 里被跳过时，B3 follow-up review 变成必做。没有 `harness/<KEY>/followup` tag 时，`report --status ready --codex-skip-reason` 会被拒。升级前已经合入的这类 lane 见上面 #44 一节的最后一条。
+- 配了 `epic_verify_command` 的项目，每个 epic 的 retro 之前多一步 `epic-verify`。没配的不变。
+- `verify_when` 默认 `rebased`，`codex_skip_gate` 默认 `warn`，`retro_gate` 的语义不变，只是检查的时机从「epic 第一次开 lane」改成「每次派发」。
+
+**测试**
+
+- `superh_test.sh` 加 K39（K39a～K39m）：warn 模式不查；block 模式有未兑现项时新 lane 不派发、给出 `retro-gate`，看板写明原因；被拦在 Finalize 的 lane 认得出、接手一行提示 regate；兑现之前 regate 拒绝；兑现之后新 lane 派发、旧 lane 给出 `regate`；regate 后 lane 在 sprint 分支最新提交上、staged 改动和未跟踪文件都回来、start tag 和 `baseline_revision` 挪好、重新排队、下一次 worker prompt 带上续作说明；放回改动冲突时 halt、解完再跑一次做完；只 prepare 过的 lane 不重排；跑两次无害。
+- `superh_test.sh` 加 K45s（K45s-a～K45s-e）：tag 打早了 `postmerge` 给 `sync` 和 WARN；`build-sync --commit --tag` 提交并把 tag 挪上去；钩子让 commit 失败时不打 tag、`postmerge` 仍给 `sync`；再跑一次提交并打 tag；sync 已经在历史里时 skip 并挪 tag。
+- `superh_test.sh` 加 K45r（K45r-a～K45r-l）：两种报错写法和时区解析、解析不出按一小时、普通的 rate limit 字样不算；429 记成 `rate_limited` 并存下种类和时间；看板文字；一路限流不挡派发；到点给出 `rate-retry` 并重排；两路 weekly 停派新 lane、已重排的照常；`rate-wait` 超时和返回；weekly 先试一路、试跑期间其余的等、试跑通过后放开；launch 进程没了从 stream 日志认出限流。
+- `superh_test.sh` 加 K47（K47a～K47c）：中文 key 的 lane 里 B1 停下后 `reopen` 认得出 spec 并提交；`_porcelain_path` 还原带引号的路径。
+- `build_pipeline_test.sh` 加 S4：`--tag` 不带 `--commit` 报错；钩子让 commit 失败时不打 tag、改动仍 staged；成功时提交并挪走打早的 tag；再跑 skip 并给出 `TAGGED=`；sync 已在历史里时挪 tag；单行和块写法的 story 状态都读得出。
+- `superh_test.sh` 加 K40（K40a～K40j）：有 `.gitmodules` 没配 `submodules` 时 start-run 和 doctor 告警；在 `GIT_CONFIG_GLOBAL=/dev/null` 下，合流后的 update 从本机路径 url 取到提交，仓库配置没变；提交不在 url 仓库时告警记进 lane，tick 的 `submodule_warn` 和 `attention`、看板列出，postmerge 给出 `NEXT=submodule-update`，`submodule-update` 先 halt，提交推上去之后修好并清掉告警；worker prompt 写明只提交到本路分支；build 后缀按 lane 和 run-inline 写法不同，stage 4 后缀提到 `SUBMODULE_DIRTY=`。加 K41（K41a～K41n）：`submodules` 的块写法、流式写法和旧写法；prepare 从主 worktree 的子模块仓库克隆、检出 `up/story-<KEY>`、共享配置里的 url 不变；integrate 推送主线；worker prompt 里子模块里的编号；子模块里撞号时在 lane 的子模块分支上改号提交、父仓库指针跟上、引用改掉；推送失败记成告警、下一路仍然拿到只在主 worktree 里的提交、`submodule-advance` 补推并清掉告警；`submodule-branches` 按前缀列本地和 remote 分支，`--prune` 不碰远端，`--prune --remote` 只删已并入的；run-inline 的 `submodule-advance` 快进并推送，指针不是 `origin/<主线>` 的后代时 halt；子模块里的 `sequences` 没列进 `submodules` 时 start-run 告警。
+- K36 跟着改了：lane 的子模块现在是 prepare 克隆的，假 worker 在克隆里提交并推回主 worktree 的子模块仓库；K36e 看 lane 克隆里的分支，K36h 用一个手工建的子模块 worktree 测 `IN_USE=`。
+- `harness_commit_rename_submodule_test.sh` 加 U4（子模块里有没提交的改动时 stage 4 halt、输出 `SUBMODULE_DIRTY=`、什么都没 stage）、U5（在子模块里提交之后 stage 4 照常 stage 指针）。
+- `harness_prompt_suffix_test.sh` 加 Test 9：每个 stage 都有结束标记一节，标记里的阶段名对（`4` 是 `codex-fix`，`6` 是 `retro`），没有「同步阻塞」的说法，build 的返回报告要求最后一行写标记。加 Test 10：build、implement、`2`、`4`、`chore` 有串行一节，`1`、`3`、`5`、`6` 没有；编译令牌那句只在配了 `build_slots` 时出现；负载抖动一节提到 `CONCURRENT=`。原来几处 `python3 ... | grep -q` 改成先取输出再 grep：后缀变长后超过一次写缓冲，`grep -q` 提前关管道，pipefail 把写端的 SIGPIPE 算成失败。
+- `superh_test.sh` 加 K42（K42a～K42d）：worker 留下 in-progress 的 spec 和未提交改动、没有回报就退出时，launch 输出 `EXIT_STATE=` 和新的 `DETAIL=`，看板一致，retry 保留半成品并重排；还没有 spec 的后台退出仍是 #16 的说法。加 K43（K43a～K43e）：lane 里一个吃了 1 秒以上 CPU 的进程和编译令牌占用者被记下，主 worktree 里空闲的进程和 superh.py 自己不记；flaky.json 的 `concurrent` 字段；合流写进 spec 的表多一列；`SUPERH_PROC_ROOT` 指向空目录时留空；`flaky --list` 显示。
+- `run_codex_review_test.sh` 加 C11～C17：提示里写明不加载 skill；只输出一阵就不动，按 `CODEX_STALL_SEC` 提前结束、报 `stalled`，`PARTIAL_FILE` 和 `.git/super-harness/codex-partial/` 下的副本都有那条 assistant 消息；一直有输出到时限报 `timeout`；超时时从 codex-companion 的 job 日志摘出完整消息；`--detach` 加 `--wait-job` 拿到原样的结果；`--max-wait` 不够时报 `running`，再等一次拿到结果；`--split-plan` 的分组、`--paths-file` 进提示和 frontmatter、`--merge-batches` 合成报告、第二次 `--split-plan` 时跑完的批次是 `DONE=yes`。
+- `build_pipeline_test.sh` 加 K44a、K44b、K46a、K46b：codex 层被跳过时 harness-state 给出 `followup` 并点名补位 reviewer、打了 followup tag 之后回到 `sync`；`--codex-skipped` 的列表、`CONSECUTIVE=`、`GATE=`，已归档的 marker 不列；处理记录把 high 记成 medium 时 stage 4 halt 并给出 `CODEX_SEVERITIES=`，照抄时通过；build 后缀带上 #46 的三条。
+- `superh_test.sh` 加 K44（K44a～K44f）：tick 的 `codex_skipped` 列出 marker 和相邻两条；看板在「需要你处理」里列出、补跑之后消失；带 `--codex-skip-reason` 的 `ready` 没有 followup tag 被拒、有 tag 时通过；`blocked` 回报不受影响。
+- `superh_test.sh` 加 K45（K45a～K45u）：`verify_when: always` 时没 rebase 也跑；worker 回报验证没跑完时看板标出、没 rebase 也跑 `verify_command`、失败 held、修好后合入；没配 `verify_command` 时输出 WARN、看板列到 retro 之前。rebase 里解冲突后 `REBASE_CHANGED=1`、检查命令在检出那个提交的临时 worktree 里执行、跑完删掉，失败时 held（`rebase_check`）、sprint 分支不动，接手提示写着 `--accept-rebase-check`，加上它之后合入、spec 对应表标「变了」，看板写「rebase 时改了 1 个提交」；只有账本冲突的 rebase 是 `REBASE_CHANGED=0`、表还是三列。钩子在没 rebase 的 lane 上执行、拿到 sprint head 和起点、改动成为 `chore(<KEY>): integrate hook` 提交、`verify_command` 跟着跑；钩子失败时 held（`hook`）、lane 和工作区退回原样，修好后合入。没配 `epic_verify_command` 时直接给 retro；配了先给 `epic-verify`，失败不停、结果文件里有输出和各路记录，之后给 retro、看板列出，再执行只输出文件；`--notes-only` 只写记录。
+- 合并时补了 K44g：升级前合入、codex 层被跳过又没做 follow-up 的 lane，`postmerge` 给 `NEXT=sync` 和 WARN。
+- `run_all_tests.sh` 35/35 通过，`superh_test.sh` 403 项。
+
 ## v0.5.5 — 2026-11-16 — story_dependencies 折行和再次合流冲突（#33）、内存吃紧时的派发和回收（#34）、递增编号撞号（#35）、子模块合流（#36）、负载抖动记录（#37）、run --epic（#38）
 
 **story_dependencies 折成两行就丢前置（#33）**
