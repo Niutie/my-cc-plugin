@@ -292,7 +292,8 @@ printf -- '---\nstatus: draft\n---\n# newer draft\n' > "$P11/prd-demo-2026-11-12
 printf -- '---\nstatus: final\n---\n# older final\n' > "$P11/prd-demo-2026-11-01/prd.md"
 check_case "F11 final beats newer draft; newest final wins" "$F11" 0 \
     '"prd_path": "_bmad-output/planning-artifacts/prds/prd-demo-2026-11-07/prd.md"'
-sed -i 's/status: final/status: draft/' "$P11/prd-demo-2026-11-07/prd.md" "$P11/prd-demo-2026-11-01/prd.md"
+sed -i.sedbak 's/status: final/status: draft/' "$P11/prd-demo-2026-11-07/prd.md" "$P11/prd-demo-2026-11-01/prd.md"
+rm -f "$P11/prd-demo-2026-11-07/prd.md.sedbak" "$P11/prd-demo-2026-11-01/prd.md.sedbak"
 check_case "F11b no final → newest date wins" "$F11" 0 \
     '"prd_path": "_bmad-output/planning-artifacts/prds/prd-demo-2026-11-12/prd.md"'
 

@@ -282,7 +282,7 @@ dir="$(seed_repo)"
     printf -- '---\nstatus: done\n---\n# 10.10\nQ111\n' \
         > _bmad-output/implementation-artifacts/spec-10-10-error-codes.md
     git add -A; git commit -q -m seed-j1
-    sed -i 's/Q111/Q112/' _bmad-output/implementation-artifacts/spec-10-10-error-codes.md
+    sed -i.sedbak 's/Q111/Q112/' _bmad-output/implementation-artifacts/spec-10-10-error-codes.md && rm -f _bmad-output/implementation-artifacts/spec-10-10-error-codes.md.sedbak
 )
 out="$(cd "$dir" && python3 "$HARNESS_PY" retro-fulfill J1 --epic 10 --dry-run 2>&1)"
 rm -rf "$dir"
@@ -304,7 +304,7 @@ dir="$(seed_repo)"
     printf -- '---\nstatus: done\n---\n# 10.10\nQ111\n' \
         > _bmad-output/implementation-artifacts/spec-10-10-error-codes.md
     git add -A; git commit -q -m seed-j2
-    sed -i 's/Q111/Q112/' _bmad-output/implementation-artifacts/spec-10-10-error-codes.md
+    sed -i.sedbak 's/Q111/Q112/' _bmad-output/implementation-artifacts/spec-10-10-error-codes.md && rm -f _bmad-output/implementation-artifacts/spec-10-10-error-codes.md.sedbak
 )
 ex=0; out="$(cd "$dir" && python3 "$HARNESS_PY" retro-fulfill J2 --epic 10 --dry-run 2>&1)" || ex=$?
 rm -rf "$dir"

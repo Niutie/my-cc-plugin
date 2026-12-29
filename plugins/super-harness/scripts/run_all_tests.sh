@@ -52,7 +52,8 @@ KNOWN_STALE=()
 
 is_known_stale() {
     local name="$1"
-    for s in "${KNOWN_STALE[@]}"; do
+    # bash 3.2 + set -u: an empty array must not be expanded bare
+    for s in ${KNOWN_STALE[@]+"${KNOWN_STALE[@]}"}; do
         [ "$s" = "$name" ] && return 0
     done
     return 1
@@ -113,8 +114,8 @@ run_one() {
 
 dump_log_tail() {
     local name="$1" log="$2"
-    echo "  ---- last 25 lines of $name output ----"
-    tail -n 25 "$log" | sed 's/^/  | /'
+    echo "  ---- failures and last 25 lines of $name output ----"
+    { grep -E -A6 '^ *(FAIL|✗)' "$log" | head -n 60; echo "..."; tail -n 25 "$log"; } | sed 's/^/  | /'
     echo "  ---------------------------------------"
 }
 

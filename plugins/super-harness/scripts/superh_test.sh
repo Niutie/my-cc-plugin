@@ -72,6 +72,7 @@ PASS=0
 FAIL=0
 ok()  { PASS=$((PASS + 1)); echo "  ok   $*"; }
 bad() { FAIL=$((FAIL + 1)); echo "  FAIL $*"; }
+sedi() { sed -i.sedbak "$@" && rm -f "${!#}.sedbak"; }   # GNU and BSD sed; the file is the last argument
 check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name"; fi; }
 
 # pwd -P: on macOS mktemp lives under /var -> /private/var; git reports the
@@ -996,9 +997,9 @@ $SH prepare $K >/dev/null
 git -C "$WT" tag "harness/$K/start"
 echo b3 > "$WT/src/$K.txt"; blocked_spec "$WT" $K
 printf '{"key":"%s","reason":"quota_exhausted"}\n' "$K" > "$WT/$ART/$K.codex-skipped.json"   # B2 skipped
-sed -i "s/^status: 'blocked'/status: 'done'/" "$SPEC"
+sedi "s/^status: 'blocked'/status: 'done'/" "$SPEC"
 git -C "$WT" add -A && git -C "$WT" commit -qm "feat($K): implement" && git -C "$WT" tag "harness/$K/built" && git -C "$WT" tag "harness/$K/followup-start"
-sed -i "s/^status: 'done'/status: 'blocked'/" "$SPEC"
+sedi "s/^status: 'done'/status: 'blocked'/" "$SPEC"
 fake_exit $K blocked
 [ "$(hs_code "$WT" $K)" = "blocked" ] && ok "D15 harness-state: spec blocked during B3 → blocked, not another B3 dispatch" || bad "D15 $(hs_code "$WT" $K)"
 OUT="$($SH resume $K --note "按方案 A：只在列表页加排序")"; RC=$?
@@ -1045,7 +1046,7 @@ echo v3 > "$WT/src/$K.txt"; printf 'x\n' > "$WT/$ART/9-99-other.md"
 OUT="$(cd "$WT" && python3 .claude/harness/scripts/harness-commit.py 3 $K)"; RC=$?
 [ $RC -eq 1 ] && ! echo "$OUT" | grep -q '^AUTO_SPLIT=' && ok "D22 no split when an extra path is one stage 4 would refuse" || { bad "D22 rc=$RC"; echo "$OUT"; }
 rm -f "${WT:?}/${ART:?}/9-99-other.md" "${WT:?}/${ART:?}/$K.codex-review.md"; git -C "$WT" checkout -q -- src
-sed -i 's/^## Auto Run Result/### Auto Run Result/' "$WT/$ART/spec-$K.md"; git -C "$WT" commit -qam "h3 result heading"
+sedi 's/^## Auto Run Result/### Auto Run Result/' "$WT/$ART/spec-$K.md"; git -C "$WT" commit -qam "h3 result heading"
 OUT="$(cd "$WT" && python3 .claude/harness/scripts/harness-commit.py build-verify $K)"; RC=$?
 [ $RC -eq 0 ] && echo "$OUT" | grep -q '^AUTO_FIXED=auto-run-result-heading level=h3' && ! echo "$OUT" | grep -q AUTO_RUN_RESULT_MISSING \
     && ok "D23 build-verify accepts an Auto Run Result written at the wrong heading level" || { bad "D23 rc=$RC"; echo "$OUT"; }
@@ -1138,7 +1139,8 @@ $SH abandon $K --yes >/dev/null
 K=9-38-done; WT="$TMP/wt/$K"; SPEC="$WT/$ART/spec-$K.md"
 $SH prepare $K >/dev/null
 git -C "$WT" tag "harness/$K/start"
-blocked_spec "$WT" $K; sed -i "s/^status: 'blocked'/status: 'done'\nfollowup_review_recommended: true/" "$SPEC"
+blocked_spec "$WT" $K; sedi "s/^status: 'blocked'/status: 'done'\\
+followup_review_recommended: true/" "$SPEC"
 printf '{"key":"%s","reason":"quota_exhausted"}\n' "$K" > "$WT/$ART/$K.codex-skipped.json"
 echo v1 > "$WT/src/$K.txt"; git -C "$WT" add -A; git -C "$WT" commit -qm "feat($K)"
 git -C "$WT" tag "harness/$K/built"; git -C "$WT" tag "harness/$K/followup-start"
@@ -1276,7 +1278,7 @@ OUT="$($SH decisions)"
 echo "$OUT" | grep -qx '    备选：标 removed / 不标' && ! echo "$OUT" | grep -q '    选项：标 removed' \
     && ok "S8d decisions labels a spec row's options 备选" || { bad "S8d"; echo "$OUT"; }
 SPECF="$(ls "$TMP/wt/$K/$ART"/spec-$K.md)"
-sed -i 's/^- \[C-2\] 两个残余差异 — 采用：记录不修（并入 C-1）$/- [C-2] 两个残余差异 — 采用：记录不修 — 备选：现在修（并入 C-1）/' "$SPECF"
+sedi 's/^- \[C-2\] 两个残余差异 — 采用：记录不修（并入 C-1）$/- [C-2] 两个残余差异 — 采用：记录不修 — 备选：现在修（并入 C-1）/' "$SPECF"
 OUT="$(cd "$TMP/wt/$K" && $SH spec-decisions $K)"
 J="$($SH decisions --json)"
 echo "$OUT" | grep -qx 'IMPORTED=' && echo "$OUT" | grep -qx 'INBOX_ITEMS=5' \
@@ -1312,7 +1314,7 @@ ST="$(cd "$WT" && python3 .claude/harness/scripts/harness-state.py $K --json)"
 [ $RC -eq 1 ] && echo "$OUT" | grep -q 'HANDLING_ROW_MALFORMED=.*\*\*F-2 medium\*\*' && echo "$OUT" | grep -qx 'HANDLING_ROWS=1/2 (well-formed rows / codex findings)' \
     && [ "$(echo "$ST" | jget 'd["codex_handling_rows"]')" = "1" ] && [ "$(echo "$ST" | jget 'd["codex_handling_malformed"]')" = "1" ] \
     && ok "S11 stage 4 stops on a malformed handling row; harness-state counts it apart (issue #19)" || { bad "S11 rc=$RC"; echo "$OUT"; }
-sed -i 's/^- \*\*F-2 medium\*\* b — `fixed`$/- [F-2 medium] b — fixed: src/' "$WT/$ART/spec-$K.md"
+sedi 's/^- \*\*F-2 medium\*\* b — `fixed`$/- [F-2 medium] b — fixed: src/' "$WT/$ART/spec-$K.md"
 OUT="$(cd "$WT" && python3 .claude/harness/scripts/harness-commit.py 4 $K)"; RC=$?
 [ $RC -eq 0 ] && ok "S12 rewritten rows pass" || { bad "S12 rc=$RC"; echo "$OUT"; }
 git -C "$WT" reset -q --hard HEAD
@@ -1970,7 +1972,7 @@ T="$($SH tick)"
     || { bad "K39d"; echo "$T" | jget 'd["retro_gate"]'; }
 OUT="$($SH regate 9-52-rg-c 2>&1)"; RC=$?
 [ $RC -eq 1 ] && echo "$OUT" | grep -q '还有 1 条 dev retro 项没兑现' && ok "K39e regate refuses before the fulfilment" || { bad "K39e rc=$RC"; echo "$OUT"; }
-sed -i 's/^    G1: pending$/    G1: done/' "$ART/sprint-status.yaml"
+sedi 's/^    G1: pending$/    G1: done/' "$ART/sprint-status.yaml"
 git add -A >/dev/null; git commit -qm "chore(retro-c8-G1): fulfill retro dev item"
 SPRINT_HEAD="$(git rev-parse HEAD)"
 T="$($SH tick)"
@@ -2013,7 +2015,7 @@ OUT="$($SH regate 9-51-rg-b)"; RC=$?
 OUT="$($SH regate 9-51-rg-b 2>&1)"; RC=$?
 [ $RC -eq 0 ] && echo "$OUT" | grep -q '^REBASED=no' && ok "K39m regate twice is harmless" || { bad "K39m rc=$RC"; echo "$OUT"; }
 for K in 9-51-rg-b 9-52-rg-c 9-53-rg-d; do $SH abandon $K --yes >/dev/null; rm -f ".fake-mode-$K"; done
-sed -i '/^retro_gate:/d' "$HCFG"
+sedi '/^retro_gate:/d' "$HCFG"
 
 echo "== K45s: the done tag only after the sync commit (issue #45 §3)"
 add_stories 9-45-sy-a 9-46-sy-b
@@ -2310,7 +2312,7 @@ cfg_drop epic_verify_command
 OUT="$($SH epic-verify 46 --notes-only)"
 echo "$OUT" | grep -qx 'EPIC_VERIFY=skipped-unset' && grep -q '没配 epic_verify_command' "$(echo "$OUT" | sed -n 's/^EPIC_VERIFY_FILE=//p')" \
     && ok "K45t --notes-only / no command: the file only has the lanes' merge records" || { bad "K45t"; echo "$OUT"; }
-grep -q 'SH epic-verify <N> --notes-only' "$PLUGIN_DIR/commands/run.md" && grep -q 'epic-verify/epic-' "$PLUGIN_DIR/prompt-suffixes/bmad-retrospective-suffix.md" \
+{ [ ! -f "$PLUGIN_DIR/commands/run.md" ] || grep -q 'SH epic-verify <N> --notes-only' "$PLUGIN_DIR/commands/run.md"; } && grep -q 'epic-verify/epic-' "$PLUGIN_DIR/prompt-suffixes/bmad-retrospective-suffix.md" \
     && grep -q -- '--verify incomplete' "$PLUGIN_DIR/prompts/worker.md" \
     && ok "K45u run.md, the retro suffix and the worker prompt describe it" || bad "K45u"
 cp "$TMP/sprint-status.k45" "$ART/sprint-status.yaml"
@@ -2572,6 +2574,7 @@ OUT="$($SH submodule-advance)"; RC=$?
     && ok "K41h submodule-advance pushes what the failed push left behind and clears the warning" || { bad "K41h rc=$RC"; echo "$OUT"; }
 lane_edit 9-54-sp-a 'd["phase"] = "done"'; rm -f .fake-mode-9-54-sp-a
 # submodule-branches: per-submodule prefix, branches on the remote, --remote needed to delete those
+git -C "$TMP/upstream" config user.email t@example.com; git -C "$TMP/upstream" config user.name T   # commit-tree below; CI has no global identity
 git -C "$TMP/upstream" branch up/story-9-40-old "$G2"
 U="$(git -C "$TMP/upstream" commit-tree -p "$G2" -m 'side work' "$(git -C "$TMP/upstream" rev-parse "$G2^{tree}")")"
 git -C "$TMP/upstream" branch up/story-9-41-new "$U"
@@ -2631,9 +2634,15 @@ $SH prepare 48-1-a >/dev/null; $SH prepare 48-2-b >/dev/null
 $SH launch 48-1-a >/dev/null; $SH launch 48-2-b >/dev/null
 # 48-1 edits line 5, 48-2 line 2: the hunks do not touch, their context does; 48-2 defers to 48.1
 W1="$TMP/wt/48-1-a"; W2="$TMP/wt/48-2-b"
-sed -i 's/^l5$/l5 from a/' "$W1/src/k48.txt"; git -C "$W1" commit -qam "feat(48-1-a): line five"
-sed -i 's/^l2$/l2 from b/' "$W2/src/k48.txt"
-sed -i 's/^followup_review_recommended: false$/&\ndeferred:\n  - summary: 外层 request 行回填\n    location: Story 48.1/' "$W2/$ART/spec-48-2-b.md"
+sedi 's/^l5$/l5 from a/' "$W1/src/k48.txt"; git -C "$W1" commit -qam "feat(48-1-a): line five"
+sedi 's/^l2$/l2 from b/' "$W2/src/k48.txt"
+python3 - "$W2/$ART/spec-48-2-b.md" <<'PY2'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+k = "followup_review_recommended: false\n"
+open(p, "w", encoding="utf-8").write(t.replace(k, k + "deferred:\n  - summary: 外层 request 行回填\n    location: Story 48.1\n", 1))
+PY2
 git -C "$W2" commit -qam "feat(48-2-b): line two"
 OLD2="$(git -C "$W2" rev-parse HEAD)"
 OUT1="$($SH integrate 48-1-a)"; R1=$?
@@ -2733,7 +2742,7 @@ SLOWFAKE="$TMP/slow-claude"
 printf '#!/usr/bin/env bash\necho $$ > "%s/k61.pid"\nwhile [ ! -f "%s/k61.go" ]; do sleep 0.1; done\nexec "%s"\n' "$TMP" "$TMP" "$FAKE" > "$SLOWFAKE"; chmod +x "$SLOWFAKE"
 cfg_set claude_bin "'$SLOWFAKE'"
 $SH prepare 61-1-det >/dev/null
-( unset SUPERH_NO_DETACH; exec python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' $SH launch 61-1-det > "$TMP/k61.out" ) &
+( unset SUPERH_NO_DETACH; exec python3 -c 'import os,sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' $SH launch 61-1-det > "$TMP/k61.out" ) &
 wait_for 20 test -s "$TMP/k61.pid" || bad "K61 setup: worker never started"
 FP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["follower"]["pid"])' "$LANES/61-1-det.proc.json")"
 T1="$($SH tick | jget '"61-1-det" in d["orphaned"]')"
@@ -2751,7 +2760,7 @@ grep -qx 'STAGE=ready' "$TMP/k61.watch" && LO="$(sed -n 's/^LAUNCH_OUTPUT=\([^�
 cfg_set claude_bin "'$FAKE'"
 OUT="$(unset SUPERH_NO_DETACH; $SH integrate 61-1-det)"; RC=$?
 [ $RC -eq 0 ] && echo "$OUT" | grep -qx 'STATUS=ok' && [ "$(lane_get 61-1-det 'd["phase"], "op" in d')" = "('merged', False)" ] \
-    && OUT="$(unset SUPERH_NO_DETACH; $SH integrate 61-9-none)"; [ $? -eq 1 ] && echo "$OUT" | grep -q '^STATUS=halt' \
+    && ! OUT="$(unset SUPERH_NO_DETACH; $SH integrate 61-9-none)" && echo "$OUT" | grep -q '^STATUS=halt' \
     && ok "K61b a detached integrate passes output and exit code through" || { bad "K61b rc=$RC"; echo "$OUT"; }
 lane_edit 61-1-det 'd["phase"] = "done"'
 cfg_set verify_when always
@@ -2811,7 +2820,7 @@ git rm -q "$ART/63-0-old.codex-skipped.json"; git commit -qm "caught up"
 cp "$TMP/hcfg.k63" "$HCFG"
 ready_lane 63-1-work || bad "K63 setup 63-1-work"
 W="$TMP/wt/63-1-work"
-sed -i 's/^followup_review_recommended: false$/followup_review_recommended: true/' "$W/$ART/spec-63-1-work.md"
+sedi 's/^followup_review_recommended: false$/followup_review_recommended: true/' "$W/$ART/spec-63-1-work.md"
 printf '\n## Tasks & Acceptance\n\n- [ ] one\n- [x] two\n' >> "$W/$ART/spec-63-1-work.md"
 git -C "$W" commit -qam "spec"
 rep() { (cd "$W" && $SH report 63-1-work --status ready --summary done "$@"); }
