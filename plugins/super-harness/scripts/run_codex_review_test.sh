@@ -47,6 +47,7 @@ pass() { echo "PASS [$1]"; }
 fail() { echo "FAIL [$1]: $2" >&2; failed=$((failed+1)); }
 
 T="$(mktemp -d -t rcr_test.XXXXXX)" || exit 1
+T="$(cd "$T" && pwd -P)"   # macOS: /var is a link to /private/var, git prints the latter
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/repo" "$T/fx"
 cat > "$T/bin/node" <<'EOF'

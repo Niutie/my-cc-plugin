@@ -7832,7 +7832,12 @@ def _group_alive(r) -> bool:
     if not pid:
         return False
     if proc_matches(pid, r.get("pid_start")):
-        return True
+        # killed but not reaped yet (its parent is init / launchd) is not running
+        try:
+            st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            st = ""
+        return not st.strip().startswith("Z")
     if pid_alive(pid):       # the pid now belongs to somebody else
         return False
     try:
@@ -7895,6 +7900,10 @@ def _leftovers(ctx, key: str, stop: bool) -> int:
     for r in bg_live(ctx, key):
         if stop:
             kill_group(int(r["pid"]), r.get("pid_start") if proc_matches(int(r["pid"]), r.get("pid_start")) else None)
+            for _ in range(20):      # the kernel may need a moment to drop the group
+                if not _group_alive(r):
+                    break
+                time.sleep(0.1)
             state = "没有停掉" if _group_alive(r) else "已结束"
         else:
             state = "还在跑"

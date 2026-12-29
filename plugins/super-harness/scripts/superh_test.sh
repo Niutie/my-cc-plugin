@@ -1816,7 +1816,7 @@ LA="$(git rev-parse HEAD:vendor/up)"
     && ok "K36a after the ff the submodule mainline moves forward and the main checkout follows (main worktree clean)" || { bad "K36a rc=$RC"; echo "$OUT"; git status --short; }
 OUT="$($SH integrate 9-74-sm-b)"; RC=$?
 M="$(git rev-parse HEAD:vendor/up)"
-[ $RC -eq 0 ] && echo "$OUT" | grep -q '^SUBMODULE_MERGED=vendor/up ' && [ "$(git -C vendor/up rev-list --parents -n1 "$M" | wc -w)" = 3 ] \
+[ $RC -eq 0 ] && echo "$OUT" | grep -q '^SUBMODULE_MERGED=vendor/up ' && [ "$(git -C vendor/up rev-list --parents -n1 "$M" | wc -w)" -eq 3 ] \
     && git -C vendor/up merge-base --is-ancestor "$LA" "$M" \
     && ok "K36b gitlink conflict resolved by a merge in the submodule, no merge-fix agent" || { bad "K36b rc=$RC"; echo "$OUT"; }
 git show HEAD:compat.txt | grep -qx "upstream: $M" && ok "K36c the manifest points at the merge" || { bad "K36c"; git show HEAD:compat.txt; }
@@ -2385,6 +2385,7 @@ grep -qx 'EXIT_STATE=spec_status=- dirty=2' "$TMP/bg.out" && grep -q '^DETAIL=wo
     && ok "K42d no spec yet → EXIT_STATE says so, the issue #16 wording stays" || { bad "K42d"; cat "$TMP/bg.out"; }
 
 echo "== K43: flaky notes the pipeline's own concurrent commands (issue #43)"
+noproc() { [ ! -d "${SUPERH_PROC_ROOT:-/proc}/self" ]; }   # macOS: only build-slot holders are recorded, not other commands
 add_stories 9-57-cc
 git add -A >/dev/null; git commit -qm "fixture: concurrent story"
 ready_lane 9-57-cc || bad "K43 setup"
@@ -2401,24 +2402,24 @@ cfg_set build_slots 1
 ( cd "$WT" && exec $SH build-slot --key 9-57-cc -- sh -c "echo held > $TMP/k43-slot; while [ ! -f $TMP/k43-go ]; do sleep 0.1; done" ) & SP=$!
 wait_for 20 test -f "$TMP/k43-slot" || bad "K43 setup: build-slot holder never ran"
 OUT="$(cd "$WT" && $SH flaky --test 'TestBodyCapTruncates' --excerpt 'context deadline exceeded')"
-echo "$OUT" | grep -q '^CONCURRENT=9-57-cc: python3 -c # fake-go-test-all import sys, time .*（CPU [0-9.]*s）$' \
+{ noproc || echo "$OUT" | grep -q '^CONCURRENT=9-57-cc: python3 -c # fake-go-test-all import sys, time .*（CPU [0-9.]*s）$'; } \
     && echo "$OUT" | grep -q '^CONCURRENT=9-57-cc: sh -c .echo held.*（编译令牌）$' \
     && ! echo "$OUT" | grep -q 'fake-light-main' && ! echo "$OUT" | grep -q '^CONCURRENT=.*superh.py' \
     && ok "K43a flaky lists the heavy command in the lane and the build-slot holder, not idle or own processes" \
     || { bad "K43a"; echo "$OUT"; }
 touch "$TMP/k43-go"; wait $SP
 cfg_set build_slots 0
-python3 - "$LANES/../flaky.json" <<'PY' && ok "K43b flaky.json keeps them in the record's concurrent field" || bad "K43b"
+python3 - "$LANES/../flaky.json" "$(noproc && echo no)" <<'PY' && ok "K43b flaky.json keeps them in the record's concurrent field" || bad "K43b"
 import json, sys
 it = [i for i in json.load(open(sys.argv[1]))["items"] if i["key"] == "9-57-cc"][-1]
 c = it["concurrent"]
-assert any("fake-go-test-all" in x["cmd"] and x["where"] == "9-57-cc" and x["cpu_s"] >= 1 for x in c), c
+assert sys.argv[2] or any("fake-go-test-all" in x["cmd"] and x["where"] == "9-57-cc" and x["cpu_s"] >= 1 for x in c), c
 assert any(x.get("build_slot") == 0 for x in c), c
 PY
 OUT="$($SH integrate 9-57-cc)"; RC=$?
 SPEC_TXT="$(git show "HEAD:$ART/spec-9-57-cc.md")"
 [ $RC -eq 0 ] && echo "$SPEC_TXT" | grep -q '| 时间 | 用例 | load average（1/5/15 分钟） | CPU | 本流水线同时在跑 | 失败输出摘录 |' \
-    && echo "$SPEC_TXT" | grep -q "TestBodyCapTruncates.*（编译令牌）; .*9-57-cc: python3 -c # fake-go-test-all .*（CPU [0-9.]*s） | context deadline exceeded |$" \
+    && { noproc && F='' || F='; .*9-57-cc: python3 -c # fake-go-test-all .*（CPU [0-9.]*s）'; echo "$SPEC_TXT" | grep -q "TestBodyCapTruncates.*（编译令牌）$F | context deadline exceeded |$"; } \
     && ok "K43c the spec's load-flake table gets a column for them" || { bad "K43c rc=$RC"; echo "$OUT"; echo "$SPEC_TXT" | tail -5; }
 lane_edit 9-57-cc 'd["phase"] = "done"'
 kill $HP $LP 2>/dev/null; wait $HP $LP 2>/dev/null
