@@ -52,6 +52,8 @@ bash .claude/harness/scripts/run_retro_self_audit.sh <prev_epic_num>
 - 「结果」不是通过（`epic_verify_command` 没通过、超时、没跑完）：失败的测试和可能相关的 story 写进 retro 的发现。
 - 表里「worker 回报的验证」是「没跑完」、合流验证又不是 `passed` 的 story：这些测试从没在合并后的代码上跑过，写进发现。
 - 表里有「rebase 时内容变了的提交」的 story：冲突解决并进了这些提交，在 spec 末尾的提交对应表里标着「变了」。retro 用 `git range-diff <旧>~1..<旧> <新>~1..<新>` 看改了什么，改了行为的写进发现。
+- 「无」不等于 rebase 什么都没动。「只有上下文变了的提交」「rebase 时脚本处理过的文件」「合流冲突」三列（issue #52）：冲突解过的、代码文件上下文变了的，同样用 range-diff 看一眼；只有账本自动合并的不用细看。
+- 「可能没人做的延后项」一节（issue #49）：读两边的 spec 和代码，确认这件事有没有人做，没做的写进发现，按「deferred-work 分诊」给它找去处。
 
 文件不存在（inline 模式，或者调度者没有生成）时跳过这一节。
 
@@ -314,9 +316,8 @@ retro skill 在做 superseded / 大群合并 / status 翻动时**必须**按 sch
 bash .claude/harness/scripts/grep_deferred_buckets.sh --emit-section1
 ```
 
-retro 写作时拿 emit 输出与 deferred-work.md §1 AUTO-GENERATED 块对比；如不一致
-（dev 期间漏 regen），retro 顺手 regen（用 Edit/Write 更新文件即可——
-**不做 git 操作**，commit 由主 agent 的 stage ⑥ `harness-commit.py` 统一收口）。
+build-sync、retro-fulfill 和 stage ⑥ 提交前都会重算 §1（issue #51），retro 引用总账数字时
+以这条命令的输出为准，不用自己改 §1。
 
 ---
 
@@ -357,11 +358,13 @@ bash .claude/harness/scripts/grep_pending_deferred_for_story.sh --epic <EPIC>
 
 - 处理完以后，列表里的条目要么已关闭，要么有了新 target，要么是 `needs-review`。
   不要留下仍是 `pending` 的 `[target:Epic M]`。
-- 已经是 `needs-review`、这次也没有新证据的条目，不用再动。
+- 已经是 `needs-review`、这次也没有新证据的条目，不用再动。例外：历史里写着「交给的 Story X.Y
+  在导入时已经 done」的，是 build-sync 标出来的无主延后项（issue #49）。读两边的 spec 和代码，
+  确认有没有人做过，做了的改 `resolved`，没做的按上表给它找去处，并在 retro 里写成一条发现。
 - 没改代码就不要写 `resolved`。拿不准就写 `needs-review`。
 - 不新增 FU，不改 FU id 和一句话描述。改 target 时，新值必须是 schema §3.3 里的合法写法
   （`Story X.Y` 用短格式，不写 story key 全名）。
-- 改完 ledger 后，重跑上一节的 `grep_deferred_buckets.sh --emit-section1`，更新 §1 总账。
+- §1 总账不用手工更新，stage ⑥ 的 `harness-commit.py 6` 提交前会重算（issue #51）。
 - 在 retro 文档里加一小节 `## Deferred-work 分诊`：先写总数和各去处的条数，再每条一行
   `FU-id：Epic N → 去处（理由）`。
 - 不做 git 操作，ledger 的改动由 stage ⑥ `harness-commit.py 6` 一起提交。

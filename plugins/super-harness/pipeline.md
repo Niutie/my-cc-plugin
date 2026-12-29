@@ -188,6 +188,14 @@ B2 fix 续作时 prompt 头部拼 `python3 .claude/harness/scripts/harness-state
 
 ## 1. 单条 story 流水线（严格顺序）
 
+**发版类 story 之前先补跑 codex**（issue #63；inline 模式，调度模式由 tick 判断）：`harness-project-config.yaml` 的 `codex_gate_stories` 列出发版、演练这类 story 的 key 或 glob。进入 B0 之前跑
+
+```bash
+python3 .claude/harness/scripts/harness-state.py --codex-skipped --before $KEY
+```
+
+`GATE_STORY=yes` 且 `CODEX_SKIPPED_COUNT` 大于 0 时，这个 epic 里还有 story 没有外部 review，发版会建在它们上面。`GATE=warn`：告诉用户是哪几条，照常往下走。`GATE=block`：用 Skill 工具调 `super-harness:codex-catchup`，参数 `--epic $EPIC`，补不上就 halt（§3.1 `codex_skip_gate` 那一行）。
+
 设当前 story key = `$KEY`，short id = `<epic>.<seq>`（`3-2-digest-delivery` → `3.2`），`EPIC = $(python3 .claude/harness/scripts/sprint-status.py epic-of $KEY)`。spec 路径一律用 `python3 .claude/harness/scripts/harness-state.py $KEY --story-md` 取，或用 build-verify 输出的 `SPEC_FILE=`。bmad-build-auto 不一定照 `spec-$KEY.md` 命名（中文 key 常被转写成英文 slug），harness 按 `spec-<epic>-<seq>-*.md` 的编号前缀识别，所以不要自己拼路径。
 
 ### B0：起跑
@@ -266,7 +274,7 @@ Agent({
 python3 .claude/harness/scripts/harness-commit.py build-verify $KEY
 ```
 
-- **STATUS=ok** → `git tag harness/$KEY/built`。记下输出里的 `SPEC_FILE=`（后续所有"spec 路径"都用它）、`FOLLOWUP_RECOMMENDED=` 与 `CODEX_LAYER_SKIPPED=`。`AUTO_FIXED=auto-run-result-heading` 是信息行：bmad-build-auto 把 `## Auto Run Result` 写成了别的标题层级，脚本照样认，spec 不改。`COMMITS=` / `COMMIT=` 列出 start 以来的每个提交（子 agent 在 bmad-build-auto 运行中自己提交的也在里面，bmad-build-auto 自己允许这种提交）。有 `PRE_BASELINE_COMMIT=` 和 `WARN=` 时，那几个改了项目代码的提交早于 spec 的 `baseline_revision`，不在这一轮 review 的 diff 里：在本 story 回报里写一行，lane 模式写进 `ready` 的 summary。
+- **STATUS=ok** → `git tag harness/$KEY/built`。记下输出里的 `SPEC_FILE=`（后续所有"spec 路径"都用它）、`FOLLOWUP_RECOMMENDED=` 与 `CODEX_LAYER_SKIPPED=`。`AUTO_FIXED=auto-run-result-heading` 是信息行：bmad-build-auto 把 `## Auto Run Result` 写成了别的标题层级，脚本照样认，spec 不改。`COMMITS=` / `COMMIT=` 列出 start 以来的每个提交（子 agent 在 bmad-build-auto 运行中自己提交的也在里面，bmad-build-auto 自己允许这种提交）。有 `PRE_BASELINE_COMMIT=` 和 `WARN=` 时，那几个改了项目代码的提交早于 spec 的 `baseline_revision`，不在这一轮 review 的 diff 里：在本 story 回报里写一行，lane 模式写进 `ready` 的 summary。有 `TASKS_UNCHECKED=<没勾>/<总数>` 时，spec 已经是 done 而 Tasks 还有没勾的框（issue #63）：用 SendMessage 让 build agent 逐条核对，做完的勾上并提交，没做的补做，确实不做的写明理由。不处理的话，lane 模式的 `report ready` 和 B4 的 `build-sync` 都会拦下。
   - `CODEX_LAYER_SKIPPED=true`（codex 挂在 build 里但这一轮被跳过，常见原因是超时 / 额度）→ 现在只显示 §B2.1 b) 的通知框；marker 文件推迟到 B4 第 0 步再写（B3 可能还要跑 bmad-build-auto，它要求干净工作区）。
 - **STATUS=halt**，按诊断行处理（都走 §3 halt 模板，commit 已存在、主 agent 不撤）：
   - `SPEC_STATUS_NOT_DONE=blocked` + `AUTO_RUN_RESULT=` 行：bmad-build-auto 自己 HALT 了（intent gap、spec 不达标、验证失败、review 修复循环 > 5 轮不收敛等）。lane 模式先按 §3.3 判断能不能自己接着走；不能的，把 blocking condition 贴给用户。
@@ -295,7 +303,7 @@ CODEX_AVAILABLE="$(printf '%s' "$CODEX_PROBE_JSON" | python3 -c 'import json,sys
 
 > codex-in-cc 不可用是预期内的情况（额度、未登录、未装、网络）。允许跳过，但**绝不静默**：必须写 marker + 显式通知，供事后 `/super-harness:codex-catchup` 补跑。
 
-触发来源（只看结构化信号，不搜关键词）：B2.0 pre-flight 命中；B2.2 `run_codex_review.sh` 退出码 2（第一行 `CODEX_STATUS: quota` / `auth` / `unavailable`，或者 `timeout` 按 B2.2「超时先重试一次」重跑之后仍是 `timeout`）；B2.2 的 Bash 调用被工具超时打断、没拿到 `CODEX_STATUS:` 行，重试后仍没结果（按 `timeout` 处理）；B1 验收 `CODEX_LAYER_SKIPPED=true`。
+触发来源（只看结构化信号，不搜关键词）：B2.0 pre-flight 命中；B2.2 `run_codex_review.sh` 退出码 2（第一行 `CODEX_STATUS: quota` / `auth` / `unavailable`，或者 `timeout`、`filtered` 按 B2.2 重跑一次之后仍是同样的状态）；B2.2 的 Bash 调用被工具超时打断、没拿到 `CODEX_STATUS:` 行，重试后仍没结果（按 `timeout` 处理）；B1 验收 `CODEX_LAYER_SKIPPED=true`。
 
 走到这里的 story，B3 follow-up review 必跑，并加一路对抗 reviewer 补位（见 §B3）。
 
@@ -311,14 +319,14 @@ cat > "_bmad-output/implementation-artifacts/${KEY}.codex-skipped.json" <<EOF
   "reason": "<reason>",
   "skipped_at": "${TS_ISO}",
   "skipped_at_stage": 3,
-  "stage2_base_sha": "<BASE>",
+  "stage2_base_sha": "<BASE；调度模式下 integrate 输出过 BASELINE_REVISION_REBASED 的用它>",
   "remediation": "<remediation 文本>",
   "catchup_command": "/super-harness:codex-catchup --story ${KEY}"
 }
 EOF
 ```
 
-`<reason>`：pre-flight 填 `not_installed`；B2.2 照抄脚本输出的 `CODEX_REASON=`（`quota_exhausted` / `auth_failed` / `not_installed` / `timeout` / `stalled`），Bash 工具超时填 `timeout`；B1 验收填 `in_build_layer_skipped`。字段名 `stage2_base_sha` 沿用旧 schema，值填本节的 `BASE`。B2.2 输出过 `PARTIAL_SAVED=` 的，在 `catchup_command` 之后加一行 `"partial_file": "<PARTIAL_SAVED 的值>"`（前一行末尾补逗号），没有就不加。
+`<reason>`：pre-flight 填 `not_installed`；B2.2 照抄脚本输出的 `CODEX_REASON=`（`quota_exhausted` / `auth_failed` / `not_installed` / `timeout` / `stalled` / `content_filter`），Bash 工具超时填 `timeout`；B1 验收填 `in_build_layer_skipped`。字段名 `stage2_base_sha` 沿用旧 schema，值填本节的 `BASE`。B2.2 输出过 `PARTIAL_SAVED=` 的，在 `catchup_command` 之后加一行 `"partial_file": "<PARTIAL_SAVED 的值>"`（前一行末尾补逗号），没有就不加。
 
 ##### b) 显式通知用户（不退出）
 
@@ -368,11 +376,19 @@ bash .claude/harness/scripts/run_codex_review.sh --key "$KEY" --base "$BASE" --s
 |---|---|---|
 | `CODEX_STATUS: ok` | 0 | 记下 `CODEX_FINDINGS=`（B2.3 要用），commit 报告 |
 | `CODEX_STATUS: timeout`（`CODEX_REASON=timeout` 或 `stalled`） | 2 | 第一次：按下面「超时先重试一次」重跑。重试后仍是 `timeout` → §B2.1，reason 取 `CODEX_REASON=` |
+| `CODEX_STATUS: started` | 3 | diff 太大，脚本自己转到了后台（见「大 diff」）。按下面的 `--wait-job` 等结果 |
+| `CODEX_STATUS: filtered`（`CODEX_REASON=content_filter`） | 2 | OpenAI 一侧的内容过滤拒答，常见于改密钥、鉴权的 story。原样重跑一次，同一份 diff 第二次往往能过；再被拒 → §B2.1，reason `content_filter` |
 | `CODEX_STATUS: quota` / `auth` / `unavailable` | 2 | §B2.1，reason 取 `CODEX_REASON=`，不重试 |
 | `CODEX_STATUS: error` | 1 | halt，把脚本完整输出贴给用户（`RAW_DIR=` 里有 codex 原始输出） |
 | 没有 `CODEX_STATUS:` 行（Bash 工具超时打断） | — | 同 `timeout`：第一次重试，重试后仍拿不到结果 → §B2.1，reason `timeout` |
 
 `CODEX_REASON` 区分两种超时：`timeout` 是 codex 一直有输出、只是慢；`stalled` 是 stdout 和 stderr 连续 5 分钟（`CODEX_STALL_MIN`）没有任何新输出，脚本当场结束它，不等到时限。`stalled` 多半是 codex 服务端重连之后卡住（stderr 里能看到 `Reconnecting...`），放宽时限没用，隔一会儿重跑往往能过。
+
+**大 diff**（issue #56）：增删合计 4000 行以上（`CODEX_DETACH_LINES` 可调，0 = 关）时前台很难跑完，脚本不等前台超时，直接在后台起一次 1500 秒的 review，输出 `CODEX_STATUS: started`、`CODEX_AUTO_DETACH=` 和 `CODEX_JOB=`，照下面的 `--wait-job` 等。这一次就是第一次运行，超时了仍按「超时先重试一次」再跑一次。
+
+**原样复制进来的内容不送审**（issue #56）：种子复制、vendor 导入这类提交，在 spec frontmatter 写 `codex_exclude_commits: [<提交>]`（或者给脚本加 `--exclude-commit <提交>`，可写多次）。脚本把这些提交引入的文件并进对比的起点，在临时 worktree 里只送审其余改动；这些文件后来又被改过的行照常送审。报告 frontmatter 的 `base` / `head` 仍是真实的，另有 `synthetic_base`、`excluded_commits`、`excluded_files`、`reviewed_files`，末尾一节列出没有送审的文件。提交不在 `BASE..HEAD` 里时只输出 `WARN=`，不排除。
+
+**只交付文档的 story**（issue #60）：除了 harness 自己的产物，改动全是文档时，脚本换一份提示，让 codex 审文档内容：安全边界、资源上限、并发和失败时的行为、和现有代码及架构约定的冲突。报告 frontmatter 有 `focus: document`。判断不对时在 spec frontmatter 写 `codex_focus: document` 或 `code`。文档类的 finding 照样走 B2.3，修的是文档。
 
 **超时先重试一次**（issue #44）：进 B3 之前（lane 模式也就是这一路合流之前），用 `--detach` 在后台重跑一次，时限放到 1500 秒：
 
@@ -387,6 +403,8 @@ bash .claude/harness/scripts/run_codex_review.sh --wait-job "<CODEX_JOB 的值>"
 ```
 
 这条命令每次最多等 540 秒，Bash 调用同样给 `timeout: 600000`。第一行是 `CODEX_STATUS: running`（退出码 3）就再执行一次同样的命令，直到拿到别的状态，然后按上表分支（这时的 `timeout` 不再重试）。重试只做一次。inline 模式和 lane 模式都这样做，lane 模式不要改用 Bash 的 `run_in_background`：worker 一结束本轮，它的后台任务会被一起结束，`--detach` 起的进程不受影响。
+
+codex 插件会给每个工作目录留一个常驻的 app-server broker。在 lane worktree 或临时 worktree 里跑的，脚本结束时会把它关掉（issue #54），主 worktree 的留给 Claude 会话自己管。以前留下的用 `run_codex_review.sh --stale-brokers` 查，目录已经不在的才会列出来，加 `--close` 才结束它们；这一步由用户决定，不自动做。
 
 超时和 `stalled` 时输出里可能有 `PARTIAL_FILE=` 和 `PARTIAL_SAVED=`：codex 已经给出的中间消息和 finding（从 codex-companion 的 job 日志、stderr 进度行、stdout 里摘出来），`PARTIAL_SAVED=` 是存在 `.git/super-harness/codex-partial/` 下的副本，重启不会丢。记下最后一次的 `PARTIAL_SAVED=`，B3 的补位 reviewer 和 B2.1 a) 的 marker 都要用。
 
@@ -439,6 +457,8 @@ prompt 核心：
 >
 > 立 deferred FU 之前看一眼 spec frontmatter 的 `deferred:` 列表。这个 finding 和其中第 N 条（从 1 数）说的是同一个问题时，在 FU 的「关联」里写固定标记 `covers: frontmatter deferred #N`（同时覆盖几条就写 `#2 #3`）。build-sync 导入那一条时会直接标成 superseded 并引用你的 FU，账本里不会再多出一条 pending。只认这个写法，「第 3 条」「第四项」之类的说法不算。
 >
+> 修某条 finding 时顺带把 `deferred:` 里的第 N 条也修掉了、又不用另立 FU 的，在 frontmatter 那一条上加 `resolved_by: codex F-<n>`；只修了一部分的，再加 `status: partial`，并在 `summary` 里写清还剩什么。build-sync 按它导入成 resolved 或 partial。不标的话，账本里会多出一条已经修好的 pending（issue #58）。
+>
 > 每处理完一条，**立即**在 spec 文件末尾的 `### Codex Review Handling (Stage 3)` 段（没有就新建，放在 `<intent-contract>` 之外）追加一行：`- [F-1 high] <短描述> — fixed: 改了 <files>` / `- [F-2 medium] <...> — deferred: FU-x.y.z`。这是断点续作的 progress 来源。
 >
 > **严重度照抄 codex**：`F-<n>` 的 n 是这条 finding 在报告里的顺序（从 1 数），`[F-<n> <严重度>]` 里的严重度照抄报告里这条的 `[<severity>]`，不许调低。觉得 codex 判重了，把理由写在说明里，严重度照旧。立 deferred FU 时，FU 的一句话描述开头写 `codex <严重度>：`（例如 `codex high：整包 PUT 会把刚撤销的角色写回去`），同样照抄。
@@ -475,7 +495,15 @@ Agent({
 
 codex 被跳过时接在 intent 后面的这一段（issue #44，参照 uag-duo epic-5 retro E9 的做法）：
 
-> **codex 补位**：这条 story 的外部 codex 对抗 review 被跳过了（reason `<reason>`），这一轮 follow-up review 是唯一的第二道检查。step-04 启动各 review 层之前，先 Read `.claude/harness/prompts/codex-standin-review.md`，按其中要求多启动一路对抗 reviewer，和其它层一起进 triage。codex 被跳过之前留下的中间结果：`<B2.2 最后一次输出的 PARTIAL_SAVED=，没有就写「无」>`。
+> **codex 补位**：这条 story 的外部 codex 对抗 review 被跳过了（reason `<reason>`），这一轮 follow-up review 是唯一的第二道检查。step-04 启动各 review 层之前，先 Read `.claude/harness/prompts/codex-standin-review.md`，按其中要求多启动一路对抗 reviewer，和其它层一起进 triage；这一轮改完代码之后，再按它的「修复复审」一节审一遍修复。补位 reviewer 读的完整 diff：`<主 agent 事先跑的 --write-diff 输出的 DIFF_FILE=>`。codex 被跳过之前留下的中间结果：`<B2.2 最后一次输出的 PARTIAL_SAVED=，没有就写「无」>`。
+
+dispatch 之前由主 agent 生成完整 diff，路径填进上面那一段（issue #62，以前补位 reviewer 拿到的是按文件类型和 hunk 裁过的 diff）：
+
+```bash
+bash .claude/harness/scripts/run_codex_review.sh --write-diff "$(git rev-parse --path-format=absolute --git-common-dir)/super-harness/codex-partial/$KEY.standin.diff" --key "$KEY" --base "$BASE" --spec "<spec 路径>"
+```
+
+它和 codex 看到的范围一样，只去掉逐字节相同的复制和纯改名（`IDENTICAL_FILES=`）。命令失败时填「无」，补位 reviewer 自己用 `git diff` 取。
 
 §0.B 续作 B3 时，codex 被跳过的 story 同样接上这一段。
 
@@ -509,6 +537,8 @@ python3 .claude/harness/scripts/harness-commit.py build-sync $KEY --commit --tag
 `--commit --tag` 让脚本在 stage 之后自己 commit（message 就是 `SUGGEST_COMMIT_MSG`），commit 成功才打 `harness/$KEY/done`（issue #45）。以前是主 agent 先 commit 再打 tag，commit 被打断（例如 Bash 里的包装命令崩了）而 tag 照打时，done tag 会落在 sync 之前的提交上，`postmerge` 当成已经收口。
 
 - STATUS=ok → 脚本已经提交并打好 tag，输出 `COMMITTED=<sha>` 和 `TAGGED=harness/$KEY/done <sha>`，主 agent 不再 `git commit`、`git tag`。done tag 之前就有、但打在 sync 之前的提交上时，脚本把它挪到 sync 提交上，输出 `TAG_MOVED=`。`SPRINT_STATUS_AUTO_SYNC=import-deferred key=FU-...` 行是信息，被覆盖的条目 value 是 `superseded(covered-by:FU-...)`。
+- 下面几种行原样转告用户，不 halt：`DEFERRED_TO_CLOSED_STORY=<FU> → <story>（<状态>）` 是延后项交给的那条 story 在导入时已经收口，多半两边都没做，已记成 `needs-review`（issue #49）；`DEFERRED_MAYBE_CLOSED=<FU>` 是 spec 后面的记录提到过这一条、但没写 `resolved_by`，看一眼是不是已经修掉了（issue #58）。`SPRINT_STATUS_AUTO_SYNC=refresh-section1` 是信息：deferred-work.md 的 §1 总账已按最新条目重算（issue #51）。
+- STATUS=halt 且有 `FOLLOWUP_PENDING=` 或 `TASKS_UNCHECKED=`（issue #63）→ 脚本什么都没改。前者是 spec 仍写着 `followup_review_recommended: true` 而 B3 没跑过，回去跑 B3；后者按 B1 验收那一条核对 Tasks。确定不处理的，加 `--accept-followup "<理由>"` / `--accept-unchecked "<理由>"` 重跑，理由会写进提交说明。`postmerge` 输出过 `BUILD_SYNC_ARGS=` 的，把它接在命令后面。
 - STATUS=skip（退出码 2）→ 没有要提交的，脚本照样打好 done tag（sync 早已在历史里时打在那个提交上），输出 `TAGGED=`。
 - STATUS=halt → §3。输出里有 `TAG=not-created` 的是 commit 失败了（`COMMIT_OUTPUT=` 是 git 和钩子的输出），改动还是 staged，没有打 tag；修好原因后重跑同一条命令。
 
@@ -518,13 +548,15 @@ python3 .claude/harness/scripts/harness-commit.py build-sync $KEY --commit --tag
 python3 .claude/harness/scripts/superh.py submodule-advance
 ```
 
-对 `submodules` 列出的每个子模块，脚本取当前分支 HEAD 上的子模块指针，fetch 主线所在的 remote（配了 `push` 用它，否则用主线分支的 upstream remote，再没有就用 origin），确认指针是 `<remote>/<主线>` 的后代，然后把本地主线快进到指针；配了 `push` 时再推过去。只快进，不 force。
+对 `submodules` 列出的每个子模块，脚本取当前分支 HEAD 上的子模块指针，fetch 主线所在的 remote（配了 `push` 用它，否则用主线分支的 upstream remote，再没有就用 origin），确认指针是 `<remote>/<主线>` 的后代，然后把本地主线快进到指针；配了 `push` 时再推过去。只快进，不 force。子模块的 origin 是本机一个检出着目标分支的仓库、没法 push 时，配 `advance: {mode: local-ff, repo: <路径>, branch: <分支>}`：脚本确认那个仓库当前在目标分支上、并且是指针的祖先，然后在它里面 fetch 加 `merge --ff-only`，输出 `SUBMODULE_LOCAL_FF=`（issue #55）。
 
 - STATUS=ok / skip → 继续。`SUBMODULE_MAINLINE=`、`SUBMODULE_MAINLINE_SAME=`、`SUBMODULE_PUSHED=` 是信息行。
 - STATUS=warn → 把 `WARN=` 行转告用户（例如推送失败），继续。下一条 story 的这一步会再推一次。
-- STATUS=halt（退出码 1）→ §3。`REASON=` 说明是哪种情况：主线上有指针没包含的提交，或者本地主线和指针分叉了。不要 force，交给用户。
+- STATUS=halt（退出码 1）→ §3。`REASON=` 说明是哪种情况：主线上有指针没包含的提交，本地主线和指针分叉了，或者 `advance` 的某项检查没过（仓库不在目标分支上、不能快进、工作区有改动）。不要 force，交给用户。
 
 这一步是 harness 的流程步骤，不是子 agent 的工作。子 agent 的后缀按模式写了「不前移主线」的规则，follow-up review 不会把这一步判成违规。调度模式不做这一步：integrate 在 ff 之后已经前移过主线、按 `push` 推过了，失败的记在 lane 上，tick 的 `attention` 会列出（`run` §3）。
+
+**留下的后台命令和容器**（inline 模式，issue #57）：执行 `python3 .claude/harness/scripts/superh.py leftovers $KEY --stop`。它结束子 agent 用 `superh.py bg` 起的、还在跑的命令，并列出以这条 story 命名的容器（`parallel.yaml` 的 `story_env_names`）。有 `LEFTOVER_CONTAINER=` 或 `WARN=` 时转告用户，容器不自己停。调度模式不用做，`launch` 结束和 `cleanup` 时会自动执行。
 
 **deferred-work 趋势输出**（不阻流）：
 
@@ -618,11 +650,13 @@ prompt 核心：
 等它的完成通知，按 §−1 (a) 认完成信号（结束标记 `SUPERH_RESULT: epic-<EPIC> retro ...` 加下面的验收）。
 - **瞬态 API 错误重试（issue #9 finding 4）**：retro subagent 死于瞬态 infra 错误（如 `API Error: Overloaded`，**不是**配额信号）且 `git status --porcelain` 干净 → 重新 dispatch 一次，不 halt；仍失败 → §3 halt。worktree 不干净 → 不重试，§3 halt。
 
-**验收**：至少一份新的 `epic-${EPIC}-retro-*.md`，非空。
+**验收**：至少一份新的 `epic-${EPIC}-retro-*.md`，非空。同一天重跑 retro 时文件名可以带后缀（`-recheck` 之类），stage 6 和 ⑥.5 都按文件名里的日期取最新，同一天的取最后入库的那份，没入库的算最新，并输出 `WARN=` 列出没用的几份（issue #50）。
 
 **commit row 6**：`python3 .claude/harness/scripts/harness-commit.py 6 $KEY --epic $EPIC`。脚本内部把 `epic-${EPIC}-retrospective` / `epic-${EPIC}` 翻 done（retro 的 sprint_status.py 已翻过则 no-op），从 retro md 解析 Form 1 H3 条目 seed `retro_action_items.epic-${EPIC}-retro`。STATUS=ok 输出含 `RETRO_VERDICT=<accepted|accepted-with-open-items|rejected|missing>`，**记下它**。
 
 **commit row 6-done**：`python3 .claude/harness/scripts/harness-commit.py 6-done $KEY --epic $EPIC`（通常 STATUS=skip）。
+
+retro 分诊改过 FU 的，stage 6 会顺带重算 deferred-work.md 的 §1 总账。想单独查，跑 `lint_deferred_work.sh`（§1 过期会报 `f-stale-section1`），重算用 `harness-commit.py ledger-refresh -`。
 
 ### 阶段 ⑥.5（条件触发）：Retro Residue Processing（Chore C10）
 

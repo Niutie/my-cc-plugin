@@ -27,15 +27,18 @@ allowed-tools: Bash, Read, Write, Agent, AskUserQuestion
 
 ### 后台命令
 
-`SH prepare`、`SH integrate`、`SH launch`、`SH watch` 都可能运行很久（`prepare_command`、`verify_command`、worker 本身），一律用 Bash 的后台模式运行，不要用前台模式，也不要设 timeout。前台调用会被 Bash 的时限杀掉。prepare 和 integrate 这样写，让退出码出现在输出的最后一行：
+`SH prepare`、`SH integrate`、`SH launch`、`SH watch` 都可能运行很久（`prepare_command`、`verify_command`、worker 本身），一律用 Bash 的后台模式运行，不要用前台模式。后台调用也有时限，不写 `timeout` 时默认 30 分钟，到点整个进程组被结束，所以都写上 `timeout: 7200000`（工具允许的最大值）。prepare 和 integrate 这样写，让退出码出现在输出的最后一行：
 
 ```
 Bash({
   command: "python3 .claude/harness/scripts/superh.py integrate <KEY> 2>&1; echo \"SUPERH_EXIT=$?\"",
   description: "super-harness integrate <KEY>",
-  run_in_background: true
+  run_in_background: true,
+  timeout: 7200000
 })
 ```
+
+`launch` 和 `integrate` 另外脱离了调用它的 Bash（issue #61）：真正干活的进程在自己的会话里，输出写进 `.git/super-harness/logs/<KEY>.launch.out` 和 `<KEY>.integrate.out`，你起的那个进程只负责转述输出和退出码。Bash 调用到时限被结束时，worker 和合流照常跑完，tick 把这一路放进 `orphaned`，按 §1 启动 `watch` 接着等。不要因为后台调用结束了就重新 launch 或 integrate。
 
 启动之后结束本轮回复，不要 sleep，也不要轮询。命令结束时你会收到通知。收到通知后读这条命令的完整输出：通知里给了输出文件路径就用 Read 读它，否则用读取后台任务输出的工具。最后一行 `SUPERH_EXIT=<n>` 是退出码，按它和 `STATUS=` 行分支。没收到这条命令的通知之前，不要对同一个 KEY 再启动 prepare 或 integrate。
 
@@ -83,6 +86,7 @@ python3 .claude/harness/scripts/superh.py tick
 | `regate` | retro 项已经兑现，`regate` 里的 lane 是兑现之前开的（或被 gate 拦在了 Finalize）。对每个 key 执行 `SH regate <KEY>`，见 §2.5 |
 | `mem-wait` | 有 lane 因内存被回收、或内存低于阈值挡住了派发，没有别的事可做。按「后台命令」的方式执行 `SH mem-wait`（见 §6.7），然后结束本轮 |
 | `rate-wait` | 有 lane 因 API 限流停下、还没到点（或在等试跑的那一路），没有别的事可做。按「后台命令」的方式执行 `SH rate-wait`（见 §6.8），然后结束本轮 |
+| `codex-catchup` | 剩下能派的只有发版类 story（`codex_gate_stories`），而它们所在的 epic 还有没补跑的 codex，`codex_skip_gate` 是 block（issue #63）。等 `integrating` 为空时，用 Skill 工具调 `super-harness:codex-catchup`，参数 `--epic <codex_story_gate.epics 的第一个>`。补上了就回到本节；catchup 自己 halt 了，按 §8 halt，不要反复重试 |
 | `launch` | 执行 §2 |
 | `wait` | 执行 §6 |
 | `stalled` | 执行 §7。限定了范围时，范围内还有 story 没做完，但都被挡住了（外部条件、依赖、停住的 lane） |
@@ -90,7 +94,7 @@ python3 .claude/harness/scripts/superh.py tick
 
 做完一步就回到本节开头重新 tick，不要依赖上一轮的 JSON。
 
-`orphaned` 非空时，里面的 lane 的 launch 进程已经没了，但 worker（claude 进程）还在跑，它退出时不会有通知。对其中每个 key，按「后台命令」的方式启动一次 `python3 .claude/harness/scripts/superh.py watch <KEY>`（不用加 `SUPERH_EXIT`）。worker 退出时 watch 跟着退出，你会被唤醒。已经有 watch 在跑的 lane 不会出现在 `orphaned` 里。不要对这些 lane 执行 retry，worker 还在它的 worktree 里工作。
+`orphaned` 非空时，里面的 lane 还在跑（worker 或 integrate），但你当初起的那个后台调用已经没了，它结束时不会有通知。对其中每个 key，按「后台命令」的方式启动一次 `python3 .claude/harness/scripts/superh.py watch <KEY>`（不用加 `SUPERH_EXIT`）。它结束时 watch 跟着退出，你会被唤醒，输出里的 `LAUNCH_OUTPUT=` / `INTEGRATE_OUTPUT=` 是完整输出的文件，Read 它，按 §2 / §3 处理。已经有 watch 在跑的 lane 不会出现在 `orphaned` 里。不要对这些 lane 执行 retry，worker 还在它的 worktree 里工作。
 
 每一轮都检查 `attention`。出现了新的条目（和你上次告诉用户的不同），就用一行告诉用户：key、阶段、detail、接手命令（`takeover` 字段）。然后继续循环，不要等用户回复。处理规则：
 
@@ -102,6 +106,7 @@ python3 .claude/harness/scripts/superh.py tick
 每一轮也看 `flaky_repeat`（issue #37）：同一个测试用例在两路以上被 worker 判为负载抖动。出现新的用例时用一行告诉用户：用例名、哪几路、当时的 load average，请用户决定修用例还是 `SH flaky --known "<用例>" --note "<原因>"` 登记为已知抖动。不等回复，继续循环，也不要自己改用例。
 
 每一轮也看 `decisions_pending`。有新编号时（worker 按推荐项代答的，或你自己 `decide` 记的），用一行告诉用户：编号、story、问题、采用了什么，提示「有空时 `SH confirm --all` 或推翻某一条」。不等回复，继续循环。
+- `codex_story_gate`（issue #63）：不为 null 时，要派的 story 里有发版类的，它的 epic 还有没补跑的 codex（`missing`）。`mode` 是 `warn` 时照常派发，告诉用户一行；是 `block` 时 tick 把它留着不派，别的 story 照常。
 - `quota`：tick 已经停止派发新 lane，`launch` 和 `queued` 都是空的（`quota_hold: true`）。等在跑的 lane 全部结束后，按 §8 halt。
 - `disk_full`：这一路因为磁盘写满停下（worker 回报 `disk_full`，或输出里有 `No space left on device` 这类报错，或进程丢失时余量不足），不算代码问题。告诉用户一行，不要自己 retry：余量回来后 tick 给出 `disk-retry`（每路最多自动 2 次）。到了上限的仍在 `attention` 里，留给用户。
 - `disk.ok` 为 false：磁盘余量低于 `disk_min_free_gb`。见 §6.6。
@@ -125,7 +130,8 @@ python3 .claude/harness/scripts/superh.py tick
    Bash({
      command: "python3 .claude/harness/scripts/superh.py launch <KEY>",
      description: "Run super-harness worker for <KEY>",
-     run_in_background: true
+     run_in_background: true,
+     timeout: 7200000
    })
    ```
    worker 跑完时你会收到通知。读这条命令的输出：
@@ -133,6 +139,7 @@ python3 .claude/harness/scripts/superh.py tick
    - 第一行是 `STATUS=mem-low`：可用内存低于阈值，worker 没有启动，lane 原样留着。回到 §1。
    - `STAGE=reclaimed`：worker 被回收了（见 §1 的 `reclaimed`），输出里的 `MEM=` 是现在的余量。回到 §1。
    - `SPEC_RESTORED=`：这一路的 spec 只剩很少的字节（多半是磁盘写满时被截断），脚本已经从备份恢复，短版本另存了一份。转告用户一行。`WARN=spec ...` 同样转告。
+   - `LEFTOVER_PROCESS=<pid> 已结束`：子 agent 用 `superh.py bg` 起的后台命令在 worker 退出后还在跑，脚本已经结束它们（issue #57），信息行。`LEFTOVER_CONTAINER=` 是以这条 story 命名、还在跑的容器，脚本不停它，把 `WARN=` 行转告用户。
    - 有 `ORPHAN_CONTAINER=` 行时，把容器 id 和名字转告用户：worker 退出后还挂载着这一路 worktree 的容器，多半是子 agent 起的、没人管了。不要自己停，由用户确认。
    - 第一行是 `STATUS=halt` 且有 `HOLD_KIND=env`：`parallel.yaml` 配了 `env_check_command`，环境没就绪，`env_up_command` 也没能把它起来，worker 没有启动。这一路记为 held，把 `REASON=` 和 `ENV_OUTPUT<<` 段转告用户，环境好了之后 `SH retry <KEY>`。
    - `SELF_HEAL=` 行是脚本自己修好的机械问题（例如环境没起，已经执行 `env_up_command` 起好），给用户一行进度即可。
@@ -160,7 +167,7 @@ python3 .claude/harness/scripts/superh.py tick
 python3 .claude/harness/scripts/superh.py integrate <KEY> 2>&1; echo "SUPERH_EXIT=$?"
 ```
 
-脚本会把 lane 分支 rebase 到 sprint 分支最新提交上，自动消解账本类冲突（`sprint-status.yaml` 和 `epic-N-context.md` 取 sprint 分支版本，`deferred-work.md` 按 FU 合并，每条 FU 的状态和历史行留在原来的 FU 下面），把 `harness/<KEY>/{start,built,followup-start,followup}` 这几个 tag 搬到 rebase 之后的提交上，在 lane worktree 里重跑 `build-verify`。配了 `integrate_hook_command` 时，build-verify 之前先在 lane 里执行它（没 rebase 的 lane 也执行）。`parallel.yaml` 配了 `verify_command` 时，接着在 lane worktree 里跑它：默认（`verify_when: rebased`）只有被 rebase 过的 lane 跑；`verify_when: always` 每一路都跑；worker 回报时说验证没跑完（`--verify incomplete`）的、`integrate_hook_command` 改了 lane 的，不论哪种都跑（输出 `VERIFY_REASON=rebased|always|worker-incomplete|hook-changed` 和 `VERIFY=passed|failed|skipped-unset|skipped-not-rebased`）。都通过后 ff 合并进主 worktree。
+脚本会把 lane 分支 rebase 到 sprint 分支最新提交上，自动消解账本类冲突（`sprint-status.yaml` 和 `epic-N-context.md` 取 sprint 分支版本，`deferred-work.md` 按 FU 合并，每条 FU 的状态和历史行留在原来的 FU 下面），把 `harness/<KEY>/{start,built,followup-start,followup}` 这几个 tag 搬到 rebase 之后的提交上，在 lane worktree 里重跑 `build-verify`。配了 `integrate_hook_command` 时，build-verify 之前先在 lane 里执行它（没 rebase 的 lane 也执行）。`parallel.yaml` 配了 `verify_command` 时，接着在 lane worktree 里跑它：默认（`verify_when: rebased`）只有被 rebase 过的 lane 跑；`verify_when: always` 每一路都跑；worker 回报时说验证没跑完（`--verify incomplete`）的、`integrate_hook_command` 改了 lane 的，不论哪种都跑（输出 `VERIFY_REASON=rebased|always|worker-incomplete|hook-changed|repair` 和 `VERIFY=passed|failed|skipped-unset|skipped-not-rebased`）。都通过后 ff 合并进主 worktree。
 
 输出里有 `NOTE=上次 integrate 在运行中被打断` 时，说明上一次合流被杀掉了（会话结束等），这次从断点继续，不用处理。同一路被打断超过 2 次，脚本会把它挂起（`HOLD_KIND=interrupted`），不会无限重跑。
 
@@ -171,6 +178,10 @@ python3 .claude/harness/scripts/superh.py integrate <KEY> 2>&1; echo "SUPERH_EXI
   - `FLAKY_RECORDED=`：这一路按负载抖动处理过的测试用例已写进 spec（issue #37）。
   - `NOTE=lane 被手工 rebase 到了更新的 sprint 分支提交上`：合流冲突子 agent 重新 rebase 过，脚本已改用新的起点比对。
   - `REBASE_CHANGED=<n>`、`REBASE_CHANGED_COMMIT=<旧> → <新> <说明>`：rebase 时内容变了的提交（冲突在 rebase 里解决，改动并进了被改写的 story 提交，issue #45）。n 大于 0 时告诉用户一行「rebase 时改了 n 个提交」；spec 末尾的提交对应表里标着「变了」，看板在 epic retro 之前一直列着。`REBASE_CHECK=<新> ok|accepted` 是 `rebase_commit_check_command` 的结果。
+  - `REBASE_CONTEXT_COMMIT=<旧> → <新> <文件>`：这个提交自己的改动行没变，旁边多了别人的改动（issue #52）。记在 spec 的对应表和 epic 合流记录里，不用单独告诉用户。
+  - `SPEC_BASELINE_MOVED=`：spec 的 `baseline_revision` 跟着 rebase 改成了新起点（issue #48）。`SUBMODULE_LOCAL_FF=`：子模块主线已快进到本机的上游仓库（issue #55）。
+  - `MUTUAL_DEFER=` 和它的 `WARN=`：这一路和另一路把同一类延后项交给了对方，可能两边都没做（issue #49）。照上面的规则转告用户，看板和 epic 合流记录里一直列到 retro。
+  - `NOTE=已经 ff 进 sprint 分支，之后的记录步骤出错`：合流本身成功了，脚本已经当场补记，后面会有 `RECOVERED=already-merged`。把 `ERROR_LOG=` 告诉用户，照常进入 §4，不要重跑 integrate（issue #52）。
   - `INTEGRATE_HOOK=ok|changed`、`INTEGRATE_HOOK_COMMIT=`：`integrate_hook_command` 执行过；`changed` 表示它的改动已作为 lane 上的提交 `chore(<KEY>): integrate hook` 一起合入。
   - `VERIFY_REASON=worker-incomplete`：worker 说 B1 的验证没跑完，合流时补跑了 `verify_command`。没配 `verify_command` 时没有补跑，输出 `WARN=worker 回报 B1 的验证没跑完...`，照上面的规则转告用户，看板在 epic retro 之前一直标着这一路。
 - 退出码 3（`STATUS=conflict`）：先看 `MERGE_FIX=`，要不要派子 agent 由脚本判断，你不用翻 git log。`parallel.yaml` 配了 `submodules` 时，子模块指针和兼容清单的冲突脚本已经处理过；还留在 `CONFLICT_FILE=` 里的子模块路径是子模块里真有代码冲突（输出有 `SUBMODULE_CONFLICT=` 说明原因），照常交给子 agent，不用在 prompt 后面追加子模块的处理步骤。
@@ -184,7 +195,7 @@ python3 .claude/harness/scripts/superh.py integrate <KEY> 2>&1; echo "SUPERH_EXI
 - 退出码 5：`STATUS=disk-low` 是磁盘余量不足，合流还没开始；`STATUS=disk-full` 是 build-verify 或 `verify_command` 因为磁盘写满失败，不算代码问题，这一路仍是 integrating，sprint 分支没有被改动。两种都告诉用户一行（`disk-full` 附上 `REASON=`），回到 §1：tick 在余量回来之前不会再给出这一路的合流。同一路连续 3 次 `disk-full` 会被挂起（`HOLD_KIND=disk`）。
 - 退出码 1，按下面的顺序判断：
   1. `REASON` 说的是主 worktree 不干净或不在 sprint 分支：全局 halt（§8）。这一路保持原状。
-  2. 输出里有 `HOLD_KIND=`：这一路已经记为 held，sprint 分支没有被改动，tick 会把它放进 `attention`，不会再送回合流。把 `REASON=` 贴给用户，`HOLD_KIND=verify` 时连同 `VERIFY_OUTPUT<<` 段、`build-verify` 时连同 `BUILD_VERIFY<<` 段一起贴。然后回到 §1，不要自己修，也不要自动重试。各种 `HOLD_KIND`：
+  2. 输出里有 `HOLD_KIND=`：这一路已经记为 held，sprint 分支没有被改动，tick 会把它放进 `attention`，不会再送回合流。把 `REASON=` 贴给用户，`HOLD_KIND=verify` 时连同 `VERIFY_OUTPUT<<` 段、`build-verify` 时连同 `BUILD_VERIFY<<` 段一起贴。然后回到 §1，不要自己修，也不要自动重试。只有一个例外（issue #61）：`HOLD_KIND=verify` 或 `build-verify`、这一路第一次因此挂起（`REPAIR_LEFT=2`）、输出看得出是代码或测试的问题时，执行 `SH resume <KEY> --note "<失败的用例和你看到的要点>"`，再按 §2 第 3 步 launch。worker 带着失败输出（`VERIFY_LOG=`）只修这一处，修完照常合流，合流时必跑 `verify_command`。告诉用户一行。第二次再挂起就留给用户，每一路最多修 2 次。环境问题（服务没起、磁盘、网络）不要用它。各种 `HOLD_KIND`：
      | HOLD_KIND | 含义 |
      |---|---|
      | `verify` | 合流后的代码没通过 `verify_command`（超时会先自动重跑 `verify_timeout_retries` 次，输出 `SELF_HEAL=verify-timeout-retry`，仍超时才挂起） |
@@ -220,7 +231,7 @@ python3 .claude/harness/scripts/superh.py postmerge <KEY>
 
 | NEXT | 做什么 |
 |---|---|
-| `sync` | 1. `MARKER=write` 时，按 P§1 B2.1 a) 的格式写 `<KEY>.codex-skipped.json`：reason 取 `CODEX_SKIP_REASON=`，`BASE` 取 integrate 输出的 `BASELINE_REVISION_REBASED`，没有就取 `BASELINE_REVISION`，都没有就取 `git rev-parse harness/<KEY>/start`。`MARKER=present` 或 `none` 时不要写，也不要重写已有的 marker。<br>2. 按 P§1 B4 执行 `python3 .claude/harness/scripts/harness-commit.py build-sync <KEY> --commit --tag`。脚本自己 commit，commit 成功才打 `harness/<KEY>/done`；STATUS=ok 和 STATUS=skip 都已经打好 tag（`TAGGED=`），你不再 `git commit`、`git tag`。然后输出 deferred-work 趋势。`STATUS=halt` 时全局 halt（§8）：有 `TAG=not-created` 的是 commit 失败（`COMMIT_OUTPUT=` 是原因），改动仍是 staged、没有 tag；其他的是 build-sync 本身停下。这时主 worktree 可能有已 stage 的改动，继续合流只会把问题叠上去。<br>`postmerge` 输出 `WARN=done tag 打早了` 时，说明 done tag 落在了 sync 之前的提交上（以前 sync 的 commit 被打断、tag 照打）。照样执行上面第 2 步，脚本会补上 sync 并把 tag 挪到 sync 提交上（`TAG_MOVED=`），把这行 WARN 转告用户。<br>`postmerge` 输出 `WARN=… 没有做 follow-up review` 时，是升级到 0.5.6 之前合入的 lane：codex 层在 bmad-build-auto 里被跳过，当时不要求补做 B3。照常执行第 2 步收口，把 WARN 转告用户，codex 恢复后跑 codex-catchup。 |
+| `sync` | 1. `MARKER=write` 时，按 P§1 B2.1 a) 的格式写 `<KEY>.codex-skipped.json`：reason 取 `CODEX_SKIP_REASON=`，`BASE` 取 integrate 输出的 `BASELINE_REVISION_REBASED`，没有就取 `BASELINE_REVISION`，都没有就取 `git rev-parse harness/<KEY>/start`。`MARKER=present` 或 `none` 时不要写，也不要重写已有的 marker。<br>2. 按 P§1 B4 执行 `python3 .claude/harness/scripts/harness-commit.py build-sync <KEY> --commit --tag`。`postmerge` 输出了 `BUILD_SYNC_ARGS=` 时把它接在命令后面。脚本自己 commit，commit 成功才打 `harness/<KEY>/done`；STATUS=ok 和 STATUS=skip 都已经打好 tag（`TAGGED=`），你不再 `git commit`、`git tag`。然后输出 deferred-work 趋势。`STATUS=halt` 时全局 halt（§8）：有 `TAG=not-created` 的是 commit 失败（`COMMIT_OUTPUT=` 是原因），改动仍是 staged、没有 tag；有 `FOLLOWUP_PENDING=` 或 `TASKS_UNCHECKED=` 的是 spec 没收口（issue #63），脚本什么都没改，这一路多半是升级到 0.5.7 之前回报的，问用户是补做还是带理由放行（`--accept-followup` / `--accept-unchecked`）；其他的是 build-sync 本身停下。`DEFERRED_TO_CLOSED_STORY=`、`DEFERRED_MAYBE_CLOSED=` 行转告用户，不 halt。这时主 worktree 可能有已 stage 的改动，继续合流只会把问题叠上去。<br>`postmerge` 输出 `WARN=done tag 打早了` 时，说明 done tag 落在了 sync 之前的提交上（以前 sync 的 commit 被打断、tag 照打）。照样执行上面第 2 步，脚本会补上 sync 并把 tag 挪到 sync 提交上（`TAG_MOVED=`），把这行 WARN 转告用户。<br>`postmerge` 输出 `WARN=… 没有做 follow-up review` 时，是升级到 0.5.6 之前合入的 lane：codex 层在 bmad-build-auto 里被跳过，当时不要求补做 B3。照常执行第 2 步收口，把 WARN 转告用户，codex 恢复后跑 codex-catchup。 |
 | `submodule-update` | 主 worktree 里子模块的检出和 sprint 分支上的指针对不上（`SUBMODULE_STALE=<路径> <检出> <指针>`），通常是合流后的 `git submodule update` 失败了（issue #40）。执行 `FIX=` 给出的 `SH submodule-update`：它先从还留着这个提交的 lane 借过来，再只对这一条命令放开本机路径的 file 传输。`STATUS=ok` 后重新 `postmerge`；`STATUS=halt` 时全局 halt（§8），贴出 `REASON=` 和 `HINT=`，不要自己改 git 配置 |
 | `tag` | build-sync 已经 commit，只差 tag：`git tag harness/<KEY>/done` |
 | `finish` | `SH mark <KEY> --phase done`，然后 `SH cleanup <KEY>`（配了 `lane_cleanup_command` 时它在删 worktree 前执行，可能要跑一会儿，用后台方式运行）。输出里的 `RESOURCE_RELEASED=`、`HOOK=... ok`、`SUBMODULE_BRANCH_DELETED=` 是信息行；`WARN=`（资源没释放掉、清理命令失败）转告用户，不 halt。给用户一行进度：`<KEY> 已完成（M/N），在跑 <running 数> 路`；`FOLLOWUP_NOTE=` 非空时作为第二行附上 |
@@ -311,6 +322,7 @@ worker 自己的会话撞上 API 限流时会直接退出，来不及回报。la
   回答问题后续跑：    python3 .claude/harness/scripts/superh.py resume <KEY> --note "<答复>"
   worker 留下半成品：  python3 .claude/harness/scripts/superh.py retry <KEY> --reset（retry 提示时才用，会丢掉没提交的改动）
   合流冲突手工解决后：git add 解决好的文件，重新执行 /super-harness:run（会从 rebase 现场继续）
+  合流验证没过，让 worker 修：python3 .claude/harness/scripts/superh.py resume <KEY> --note "<要点>"
   合流挂起（held）的：按看板「接手」一行处理后，python3 .claude/harness/scripts/superh.py integrate <KEY>
   磁盘写满停下的：    腾出空间后 python3 .claude/harness/scripts/superh.py retry --disk-full
   内存回收停下的：    腾出内存后 python3 .claude/harness/scripts/superh.py retry <KEY>（一次一路）

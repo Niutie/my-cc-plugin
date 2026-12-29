@@ -1167,17 +1167,61 @@ def _epic_letter(epic):
 
 
 def _find_latest_retro_md(epic):
-    """Find the most-recent epic-<epic>-retro-*.md path under ARTIFACTS_DIR.
+    """Find the most-recent epic-<epic>-retro-*.md path under ARTIFACTS_DIR, or None.
 
-    Returns absolute path or None when no match. Latest is by alphabetical
-    sort of filename (file naming convention `epic-N-retro-YYYY-MM-DD.md`
-    means lex sort == chronological sort).
-    """
-    pattern = os.path.join(ARTIFACTS_DIR, f"epic-{epic}-retro-*.md")
-    matches = sorted(glob.glob(pattern))
-    if not matches:
+    The choice (date in the name, then what was committed last on that day) is
+    harness_spec.latest_retro_md, shared with process_retro_residue.sh (issue #50)."""
+    return harness_spec.latest_retro_md(epic, ARTIFACTS_DIR)[0]
+
+
+_SECTION1_RE = re.compile(r"(?ms)^(<!-- AUTO-GENERATED(?! *-->)[^\n]*-->[ \t]*\r?\n)(.*?)(^<!-- /AUTO-GENERATED[^\n]*-->)")
+
+
+def _refresh_ledger_section1():
+    """Rewrite the AUTO-GENERATED §1 block of deferred-work.md from a fresh count
+    (issue #51: imports, retro triage and retro-fulfill changed the ledger and left
+    §1 behind). Returns "<old> → <new>" open totals when it changed the file, else
+    None. A ledger without the block, or an untouched template without any FU, is
+    left alone. Only called for commits made on the sprint branch: a lane that
+    rewrote §1 would conflict with every other lane's merge."""
+    path = f"{ARTIFACTS_DIR}deferred-work.md"
+    script = Path(__file__).resolve().parent / "grep_deferred_buckets.sh"
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
         return None
-    return matches[-1]
+    m = _SECTION1_RE.search(text)
+    if not m or not script.is_file():
+        return None
+    r = run(["bash", str(script), "--emit-section1", os.path.abspath(path)])
+    fresh = r.stdout.strip()
+    if r.returncode not in (0, 1) or "open total" not in fresh:   # 1 = a threshold is breached
+        return None
+    if [ln.rstrip() for ln in m.group(2).strip().splitlines()] == [ln.rstrip() for ln in fresh.splitlines()]:
+        return None
+    if "open total" not in m.group(2) and not re.search(r"(?m)^- \*\*FU-", text):
+        return None
+
+    def total(s):
+        k = re.search(r"open total\*{0,2} \| \*{0,2}(\d+)", s)
+        return k.group(1) if k else "-"
+    eol = "\r\n" if "\r\n" in m.group(1) else "\n"
+    body = fresh.replace("\r\n", "\n").replace("\n", eol) + eol
+    real = os.path.realpath(path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix=".deferred-work.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text[:m.start(2)] + body + text[m.end(2):])
+        os.chmod(tmp, os.stat(real).st_mode & 0o777)
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return f"{total(m.group(2))} → {total(fresh)}"
 
 
 # Review 2026-06-10 finding #29 — per-item `**Category**: dev|harness`
@@ -2673,6 +2717,12 @@ def run_build_verify(key, base=None):
         deferred = fm.get("deferred") or []
         infos.append(f"DEFERRED_COUNT={len(deferred) if isinstance(deferred, list) else 0}")
         infos.append("CODEX_LAYER_SKIPPED=" + ("true" if harness_spec.codex_layer_skipped(spec_path) else "false"))
+        todo, total = harness_spec.unchecked_tasks(spec_path)
+        if status == "done" and todo:
+            # issue #63: a done spec whose task boxes were never ticked
+            infos.append(f"TASKS_UNCHECKED={todo}/{total}")
+            infos.append(f"WARN=spec 已是 done，Tasks 里还有 {todo}/{total} 个勾选框没勾。逐条核对：做完的勾上，没做的补做，"
+                         "或者写明为什么不做；build-sync 会拦下没处理的")
         arr = harness_spec.section_text(spec_path, "Auto Run Result")
         if arr is None:
             # issue #17: the section written at the wrong heading level is still the
@@ -2876,9 +2926,46 @@ def _ensure_done_tag(key, target):
     return True, [f"TAGGED={tag} {target}"]
 
 
+def check_closeout(key, accept_followup="", accept_unchecked=""):
+    """build-sync gate (issue #63): a story was closed out while its spec still asked
+    for a follow-up review, or with task boxes nobody ticked. Returns (halt lines,
+    info lines, commit body lines). A reason given on the command line lets it pass
+    and is kept in the commit message."""
+    spec_path = harness_spec.story_md_path(key, ARTIFACTS_DIR)
+    if not os.path.basename(spec_path).startswith("spec-") or not os.path.exists(spec_path):
+        return [], [], []
+    halts, infos, body = [], [], []
+    if harness_spec.parse_frontmatter(spec_path).get("followup_review_recommended") is True:
+        ran = run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/harness/{key}/followup"]).returncode == 0
+        if ran:
+            infos.append("WARN=follow-up review 跑过一轮，spec 的 followup_review_recommended 仍是 true"
+                         "（每条 story 只跑一轮），把 Auto Run Result 里点名的风险告诉用户")
+        elif accept_followup:
+            body.append(f"followup review skipped: {accept_followup}")
+        else:
+            halts.append(f"FOLLOWUP_PENDING={spec_path} 写着 followup_review_recommended: true，但没有 harness/{key}/followup tag。"
+                         "先按 pipeline.md §1 B3 跑 follow-up review；确定不跑就加 --accept-followup \"<理由>\"")
+    todo, total = harness_spec.unchecked_tasks(spec_path)
+    if todo:
+        if accept_unchecked:
+            body.append(f"unchecked tasks {todo}/{total}: {accept_unchecked}")
+        else:
+            halts.append(f"TASKS_UNCHECKED={todo}/{total} {spec_path}。逐条核对 Tasks：做完的勾上并提交；"
+                         "确实不做的加 --accept-unchecked \"<理由>\"")
+    return halts, infos, body
+
+
+def ledger_refresh():
+    """`harness-commit.py ledger-refresh -`: rewrite §1 only, no staging, no commit."""
+    changed = _refresh_ledger_section1()
+    emit("STATUS=ok" if changed else "STATUS=skip")
+    emit(f"SECTION1={changed or 'up-to-date'}")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="Sprint pipeline commit helper")
-    parser.add_argument("stage", choices=list(STAGES.keys()) + ["build-verify"])
+    parser.add_argument("stage", choices=list(STAGES.keys()) + ["build-verify", "ledger-refresh"])
     parser.add_argument("key", help="story key, e.g. 1-2-console-api-skeleton")
     parser.add_argument("--epic", default=None, help="epic number, required for stages 6 / 6-done")
     parser.add_argument("--dry-run", action="store_true", help="do everything except `git add`")
@@ -2899,6 +2986,10 @@ def main():
                         help="build-sync only: commit with SUGGEST_COMMIT_MSG when STATUS=ok (issue #45)")
     parser.add_argument("--tag", action="store_true",
                         help="build-sync only, with --commit: tag harness/<key>/done once the commit exists")
+    parser.add_argument("--accept-followup", default="", metavar="REASON",
+                        help="build-sync only: close out although the recommended follow-up review was not run (issue #63)")
+    parser.add_argument("--accept-unchecked", default="", metavar="REASON",
+                        help="build-sync only: close out although spec tasks are unchecked (issue #63)")
     args = parser.parse_args()
 
     key = args.key
@@ -2913,7 +3004,18 @@ def main():
         sys.exit(1)
     if args.stage == "build-verify":
         sys.exit(run_build_verify(key, args.base))
+    if args.stage == "ledger-refresh":
+        sys.exit(ledger_refresh())
     spec = STAGES[args.stage]
+    closeout_info, closeout_body, sync_notes = [], [], []
+    if args.stage == "build-sync":
+        bad, closeout_info, closeout_body = check_closeout(key, args.accept_followup.strip(), args.accept_unchecked.strip())
+        if bad:
+            emit("STATUS=halt")
+            emit("REASON=spec 还有没收口的项，build-sync 没有做任何改动（issue #63）")
+            for ln in bad:
+                emit(ln)
+            sys.exit(1)
 
     # Self-contained simulation path (T1.2 verification fixture; bypasses git
     # + real sprint-status.yaml entirely). Synthesizes a retro md with D1..D5
@@ -3085,9 +3187,14 @@ def main():
             spec_md = harness_spec.story_md_path(key, ARTIFACTS_DIR)
             if os.path.exists(spec_md):
                 try:
+                    try:
+                        with open(str(get_sprint_status_path()), "r", encoding="utf-8") as f:
+                            statuses = harness_spec.sprint_story_statuses(f.read())
+                    except OSError:
+                        statuses = {}
                     imported = harness_spec.import_spec_deferred_detail(
                         key, spec_md, f"{ARTIFACTS_DIR}deferred-work.md",
-                        _today_iso(),
+                        _today_iso(), statuses=statuses, notes=sync_notes,
                     )
                     for fid, st, by in imported:
                         auto_sync_log.append(("import-deferred", fid, f"{st}(covered-by:{by})" if by else st))
@@ -3108,7 +3215,10 @@ def main():
         # Stage 6: also seed retro_action_items.epic-${epic}-retro from retro md
         if args.stage == "6" and epic:
             try:
-                retro_md = _find_latest_retro_md(epic)
+                retro_md, same_day = harness_spec.latest_retro_md(epic, ARTIFACTS_DIR)
+                if same_day:
+                    sync_notes.append(f"WARN=epic {epic} 同一天有几份 retro 文档，用最后入库的 {retro_md}"
+                                      f"（没用：{'、'.join(same_day)}）")
                 if retro_md:
                     seeded = _seed_retro_action_items(epic, retro_md, str(get_sprint_status_path()))
                     for code, _title, _category in seeded:
@@ -3133,6 +3243,12 @@ def main():
                 emit(f"REASON=chore_spec auto-fill failed (stage 6-5): {e}")
                 sys.exit(1)
 
+        # issue #51: these commits change FU statuses or add FUs on the sprint branch
+        if args.stage in ("build-sync", "6", "retro-fulfill"):
+            moved = _refresh_ledger_section1()
+            if moved:
+                auto_sync_log.append(("refresh-section1", "deferred-work.md", f"open {moved}"))
+
         # Re-fetch porcelain to reflect sprint-status.yaml mutations
         if auto_sync_log:
             paths, err = porcelain_paths()
@@ -3156,6 +3272,8 @@ def main():
                 sys.exit(1)
         emit("STATUS=skip")
         emit(f"REASON=no changes after auto-sync for stage {args.stage}; skip commit")
+        for ln in closeout_info + sync_notes:
+            emit(ln)
         if spec["suggest_tag"] and not args.tag:
             emit("SUGGEST_TAG=" + spec["suggest_tag"].format(key=key, epic=epic or ""))
         for ln in tag_lines:
@@ -3396,7 +3514,7 @@ def main():
         # issue #45: commit first, tag only a commit that exists. A commit that
         # fails (hook, a crashed wrapper) leaves the changes staged and no tag,
         # so postmerge keeps answering NEXT=sync.
-        r = run(["git", "commit", "-q", "-m", msg])
+        r = run(["git", "commit", "-q", "-m", msg] + (["-m", "\n".join(closeout_body)] if closeout_body else []))
         if r.returncode != 0:
             emit("STATUS=halt")
             emit(f"REASON=build-sync 的提交失败（git commit exit={r.returncode}），没有打 done tag；"
@@ -3420,6 +3538,8 @@ def main():
     emit(f"REASON=ready to commit (stage {args.stage})")
     for action, k, v in auto_sync_log:
         emit(f"SPRINT_STATUS_AUTO_SYNC={action} key={k} value={v}")
+    for ln in closeout_info + sync_notes + [f"ACCEPTED={b}" for b in closeout_body]:
+        emit(ln)
     for p, size_mb in auto_fixes:
         emit(f"AUTO_FIXED=binary-blob {p} action=unstaged+rm+gitignored size={size_mb}MB")
     for p, tag in extra_prunes:

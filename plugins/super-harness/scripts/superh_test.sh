@@ -48,6 +48,15 @@
 #       integrate 推送主线、推送失败记进 lane、submodule-advance 补推；子模块里的 sequences
 #       顺延；submodule-branches 看 remote 分支和 --prune --remote；run-inline 的
 #       submodule-advance 快进、不是后代时 halt（issue #41）
+#   K48 没有自己提交的 baseline（开 lane 时的 sprint 提交）rebase 之后改成 onto：BASELINE_REVISION_REBASED、
+#       spec frontmatter（issue #48）；两路把延后项互相交给对方（issue #49）；ff 之后记录出错不挂起、
+#       截断在汉字中间的 diffstat、上下文变了的提交、冲突进合流记录（issue #52）
+#   K55 子模块主线快进到本机的非裸仓库：advance: {mode: local-ff}（issue #55）
+#   K57 bg / leftovers：登记、列出、结束后台命令；cleanup 时一并结束（issue #57）
+#   K61 launch 脱离调用方：前台那个进程被杀，worker 照常跑完，tick 给 orphaned、watch 会醒；held(verify)
+#       用 resume 交回 worker 修，修完必跑 verify_command，上限 2 次；flaky 拒收空摘录（issue #61）
+#   K63 codex_gate_stories 的 story 在 epic 有没补跑的 marker 时不派发；spec 还没收口时 report ready
+#       拒收（issue #63）
 #
 # 用法：bash superh_test.sh   （从 plugin 源码树运行，脚本取同目录的 harness 脚本）
 
@@ -71,6 +80,9 @@ TMP="$(cd "$(mktemp -d)" && pwd -P)"
 # issue #31: disk_min_free_gb defaults to auto (up to 10G); pin the free space so the suite doesn't
 # depend on the machine (the K31 section lowers it per command)
 export SUPERH_TEST_DISK_FREE_GB=500
+# issue #61: launch / integrate detach from the caller; most sections kill them on purpose and
+# look at the pid they started, so they run in the foreground here (the K61 section doesn't)
+export SUPERH_NO_DETACH=1
 # issue #34: same for memory (mem_min_available_gb auto = 10% of MemTotal, at most 4G)
 export SUPERH_TEST_MEM_AVAIL_GB=64 SUPERH_TEST_MEM_TOTAL_GB=128
 trap 'rm -rf "$TMP"' EXIT
@@ -2224,15 +2236,16 @@ read -r C_SHA C_DIR _ < "$TMP/k45-rc.log"
 $SH tick | jget 'd["attention"]' | grep -q 'accept-rebase-check' && ok "K45h takeover hint names --accept-rebase-check" || { bad "K45h"; $SH tick | jget 'd["attention"]'; }
 OUT="$($SH integrate 45-4-rc-a --accept-rebase-check)"; RC=$?
 [ $RC -eq 0 ] && echo "$OUT" | grep -qx "REBASE_CHECK=${NEW_FEAT:0:12} accepted" \
-    && grep -q "| ${OLD_FEAT:0:12} | ${NEW_FEAT:0:12} | feat(45-4-rc-a): implement | 变了 |" "$ART/spec-45-4-rc-a.md" \
+    && grep -q "| ${OLD_FEAT:0:12} | ${NEW_FEAT:0:12} | feat(45-4-rc-a): implement | 变了：src/shared.txt.*；解过冲突 |" "$ART/spec-45-4-rc-a.md" \
     && grep -q '其中 1 个提交在 rebase 时内容变了' "$ART/spec-45-4-rc-a.md" \
     && ok "K45i --accept-rebase-check merges; the spec's hash table marks the changed commit" || { bad "K45i rc=$RC"; echo "$OUT"; tail -8 "$ART/spec-45-4-rc-a.md"; }
 $SH board > "$TMP/board.out"; grep -q '45-4-rc-a  rebase 时改了 1 个提交' "$TMP/board.out" && ok "K45j board: 'rebase changed 1 commit' until the retro" || { bad "K45j"; $SH board; }
 # a clean rebase (only the ledgers integrate resolves itself conflict) changes nothing
 OUT="$($SH integrate 45-5-rc-b)"; RC=$?
 [ $RC -eq 0 ] && echo "$OUT" | grep -qx 'REBASE_CHANGED=0' && echo "$OUT" | grep -q '^NOTE=auto-resolved' \
-    && ! grep -q 'rebase 时内容' "$ART/spec-45-5-rc-b.md" \
-    && ok "K45k rebased with only ledger conflicts: REBASE_CHANGED=0, the table keeps three columns" || { bad "K45k rc=$RC"; echo "$OUT"; }
+    && ! grep -q '其中 .* 个提交在 rebase 时内容变了' "$ART/spec-45-5-rc-b.md" \
+    && grep -q 'feat(45-5-rc-b): implement | 账本自动合并：_bmad-output/' "$ART/spec-45-5-rc-b.md" \
+    && ok "K45k rebased with only ledger conflicts: REBASE_CHANGED=0, the table names the ledger files (issue #52)" || { bad "K45k rc=$RC"; echo "$OUT"; }
 cfg_drop rebase_commit_check_command
 rm -f .fake-mode-45-4-rc-a
 # 5: integrate_hook_command, also for a lane that is not rebased
@@ -2403,7 +2416,7 @@ PY
 OUT="$($SH integrate 9-57-cc)"; RC=$?
 SPEC_TXT="$(git show "HEAD:$ART/spec-9-57-cc.md")"
 [ $RC -eq 0 ] && echo "$SPEC_TXT" | grep -q '| 时间 | 用例 | load average（1/5/15 分钟） | CPU | 本流水线同时在跑 | 失败输出摘录 |' \
-    && echo "$SPEC_TXT" | grep -q "TestBodyCapTruncates.*（编译令牌）; 9-57-cc: python3 -c # fake-go-test-all .*（CPU [0-9.]*s） | context deadline exceeded |$" \
+    && echo "$SPEC_TXT" | grep -q "TestBodyCapTruncates.*（编译令牌）; .*9-57-cc: python3 -c # fake-go-test-all .*（CPU [0-9.]*s） | context deadline exceeded |$" \
     && ok "K43c the spec's load-flake table gets a column for them" || { bad "K43c rc=$RC"; echo "$OUT"; echo "$SPEC_TXT" | tail -5; }
 lane_edit 9-57-cc 'd["phase"] = "done"'
 kill $HP $LP 2>/dev/null; wait $HP $LP 2>/dev/null
@@ -2604,6 +2617,209 @@ OUT="$($SH start-run)"
 echo "$OUT" | grep -q '^WARN=sequences.upmig（vendor/up/db/\*.sql）在子模块 vendor/up 里，submodules 没有列出 vendor/up' \
     && ok "K41n a sequence inside a submodule that submodules doesn't list → start-run warns" || { bad "K41n"; echo "$OUT"; }
 cfg_drop sequences
+
+echo "== K48: baseline after a rebase, mutual defers, bookkeeping after the ff (issues #48, #49, #52)"
+grep -q '^story_dependencies:' "$ART/sprint-status.yaml" || printf 'story_dependencies:\n' >> "$ART/sprint-status.yaml"
+grep -q '^epic_barrier:' .claude/harness/parallel.yaml || echo 'epic_barrier: false' >> .claude/harness/parallel.yaml
+cfg_set verify_command "''"
+add_stories 48-1-a 48-2-b
+printf 'l1\nl2\nl3\nl4\nl5\nl6\n' > src/k48.txt
+git add -A >/dev/null; git commit -qm "fixture: issue 48 stories"
+CUT="$(git rev-parse HEAD)"
+printf '\nNever: 外层回填归 Story 48.2。\n' > .fake-spec-extra-48-1-a
+$SH prepare 48-1-a >/dev/null; $SH prepare 48-2-b >/dev/null
+$SH launch 48-1-a >/dev/null; $SH launch 48-2-b >/dev/null
+# 48-1 edits line 5, 48-2 line 2: the hunks do not touch, their context does; 48-2 defers to 48.1
+W1="$TMP/wt/48-1-a"; W2="$TMP/wt/48-2-b"
+sed -i 's/^l5$/l5 from a/' "$W1/src/k48.txt"; git -C "$W1" commit -qam "feat(48-1-a): line five"
+sed -i 's/^l2$/l2 from b/' "$W2/src/k48.txt"
+sed -i 's/^followup_review_recommended: false$/&\ndeferred:\n  - summary: 外层 request 行回填\n    location: Story 48.1/' "$W2/$ART/spec-48-2-b.md"
+git -C "$W2" commit -qam "feat(48-2-b): line two"
+OLD2="$(git -C "$W2" rev-parse HEAD)"
+OUT1="$($SH integrate 48-1-a)"; R1=$?
+ONTO="$(git rev-parse HEAD)"
+OUT="$($SH integrate 48-2-b)"; RC=$?
+[ $R1 -eq 0 ] && [ $RC -eq 0 ] && echo "$OUT" | grep -qx "BASELINE_REVISION_REBASED=$ONTO" \
+    && ! echo "$OUT1" | grep -q '^BASELINE_REVISION_REBASED=' && [ "$(git rev-parse harness/48-2-b/start)" = "$ONTO" ] \
+    && git show "HEAD:$ART/spec-48-2-b.md" | grep -qx "baseline_revision: $ONTO" \
+    && ok "K48a a baseline that is the sprint commit the lane was cut from becomes the new base (output and spec)" || { bad "K48a rc=$R1/$RC cut=$CUT onto=$ONTO"; echo "$OUT"; }
+echo "$OUT" | grep -q '^MUTUAL_DEFER=48-1-a：本路「外层 request 行回填」，对方「Never: 外层回填归 Story 48.2。」' \
+    && ! echo "$OUT1" | grep -q '^MUTUAL_DEFER=' && ok "K48b two lanes handing the same work to each other are named at the second merge" || { bad "K48b"; echo "$OUT"; }
+NEW2="$(git log --format=%H --grep='line two' -1)"
+echo "$OUT" | grep -qx 'REBASE_CHANGED=0' && echo "$OUT" | grep -qx "REBASE_CONTEXT_COMMIT=${OLD2:0:12} → ${NEW2:0:12} src/k48.txt" \
+    && git show "HEAD:$ART/spec-48-2-b.md" | grep -q 'feat(48-2-b): line two | 上下文变了：src/k48.txt |' \
+    && ok "K48c only the context changed: not counted as changed, but named with its file" || { bad "K48c"; echo "$OUT"; git show "HEAD:$ART/spec-48-2-b.md" | tail -8; }
+EVF="$($SH epic-verify 48 --notes-only | sed -n 's/^EPIC_VERIFY_FILE=//p')"
+grep -q "^| 48-2-b | .* | ${NEW2:0:12}（src/k48.txt） | .*deferred-work.md (按 FU 合并).* | 无 |$" "$EVF" && grep -q '^- 48-2-b：和 48-1-a 把延后项互相交给对方' "$EVF" \
+    && ok "K48d the epic record has the context, the files the script merged and the open defer" || { bad "K48d"; cat "$EVF"; }
+for K in 48-1-a 48-2-b; do lane_edit $K 'd["phase"] = "done"'; done
+rm -f .fake-spec-extra-48-1-a
+# #52 §1: bookkeeping that raises after the ff — the lane is recorded as merged, not held
+add_stories 48-3-向量凭据热加载-版本上报与消息队列模式的一个很长的名字-再加长一点让路径被截断
+K3=48-3-向量凭据热加载-版本上报与消息队列模式的一个很长的名字-再加长一点让路径被截断
+git add -A >/dev/null; git commit -qm "fixture: long chinese key"
+ready_lane $K3 || bad "K48 setup 48-3"
+OUT="$(python3 - "$SCRIPTS" "$K3" <<'PY2'
+import sys
+sys.path.insert(0, sys.argv[1]); sys.dont_write_bytecode = True
+import superh
+real, n = superh._print_merged, []
+def flaky(*a, **k):
+    n.append(1)
+    if len(n) == 1:
+        raise UnicodeDecodeError("utf-8", b"\x87", 0, 1, "invalid start byte")
+    return real(*a, **k)
+superh._print_merged = flaky
+sys.exit(superh.main(["integrate", sys.argv[2]]))
+PY2
+)"; RC=$?
+[ $RC -eq 0 ] && echo "$OUT" | grep -q '^NOTE=已经 ff 进 sprint 分支，之后的记录步骤出错' && echo "$OUT" | grep -q '^RECOVERED=already-merged' \
+    && [ "$(lane_get $K3 'd["phase"]')" = merged ] && grep -q 'UnicodeDecodeError' "$(echo "$OUT" | sed -n 's/^ERROR_LOG=//p')" \
+    && ok "K48e an error after the ff is recorded on the spot, with the traceback in a log" || { bad "K48e rc=$RC"; echo "$OUT"; }
+python3 -B -c "
+import sys; sys.path.insert(0, sys.argv[1]); import superh
+for w in range(20, 60):
+    superh.git(['diff', '--stat=%d' % w, 'HEAD~3', 'HEAD'])" "$SCRIPTS" && ok "K48f a diffstat cut inside a Chinese character decodes" || bad "K48f"
+lane_edit $K3 'd["phase"] = "done"'
+
+echo "== K55: a submodule mainline that lives in a local checkout (issue #55)"
+rm -rf "$TMP/up55" "$TMP/p55"; git init -q -b feat "$TMP/up55"
+git -C "$TMP/up55" config user.email t@example.com; git -C "$TMP/up55" config user.name T
+echo 1 > "$TMP/up55/f"; git -C "$TMP/up55" add f; git -C "$TMP/up55" commit -qm one
+mkdir "$TMP/p55"; ( cd "$TMP/p55" && git init -q -b sprint && git config user.email t@example.com && git config user.name T \
+    && mkdir -p .claude/harness && cp -r "$SCRIPTS" .claude/harness/ && printf '.claude/\n' > .gitignore \
+    && git -c protocol.file.allow=always submodule --quiet add "$TMP/up55" up && git -C up switch -q -c dev/main \
+    && git -C up config user.email t@example.com && git -C up config user.name T \
+    && echo 2 > up/f && git -C up commit -qam two && git add -A && git commit -qm "sub" )
+printf "submodules:\n  up: {branch: dev/main, advance: {mode: local-ff, repo: '%s', branch: feat}}\n" "$TMP/up55" > "$TMP/p55/.claude/harness/parallel.yaml"
+X="$(git -C "$TMP/p55/up" rev-parse HEAD)"
+SH55="python3 $TMP/p55/.claude/harness/scripts/superh.py"
+OUT="$(cd "$TMP/p55" && $SH55 submodule-advance)"; RC=$?
+[ $RC -eq 0 ] && echo "$OUT" | grep -q '^SUBMODULE_LOCAL_FF=up .* feat .* → '"${X:0:12}" && [ "$(git -C "$TMP/up55" rev-parse feat)" = "$X" ] && [ "$(cat "$TMP/up55/f")" = 2 ] \
+    && ok "K55a the checked-out branch of the local repository is fast-forwarded, working tree included" || { bad "K55a rc=$RC"; echo "$OUT"; }
+( cd "$TMP/p55" && echo 3 > up/f && git -C up commit -qam three && git add up && git commit -qm "sub 3" )
+git -C "$TMP/up55" switch -q -c other
+OUT="$(cd "$TMP/p55" && $SH55 submodule-advance)"; RC=$?
+[ $RC -eq 1 ] && echo "$OUT" | grep -q '^REASON=.*当前分支是 other，不是 feat' && ok "K55b another branch checked out there → halt names the check" || { bad "K55b rc=$RC"; echo "$OUT"; }
+git -C "$TMP/up55" switch -q feat; echo x > "$TMP/up55/f"; git -C "$TMP/up55" commit -qam diverged
+OUT="$(cd "$TMP/p55" && $SH55 submodule-advance)"; RC=$?
+[ $RC -eq 1 ] && echo "$OUT" | grep -q '^REASON=.*不是 .* 的祖先，不能快进' && [ "$(cat "$TMP/up55/f")" = x ] && ok "K55c diverged → halt, nothing forced" || { bad "K55c rc=$RC"; echo "$OUT"; }
+
+echo "== K57: background commands of a story (issue #57)"
+OUT="$($SH bg 57-1-bg -- sh -c 'echo up; sleep 300 & wait')"
+BPID="$(echo "$OUT" | sed -n 's/^PID=//p')"; BLOG="$(echo "$OUT" | sed -n 's/^LOG=//p')"
+wait_for 10 grep -q up "$BLOG"
+L1="$($SH leftovers 57-1-bg)"; L2="$($SH leftovers 57-1-bg --stop)"
+echo "$L1" | grep -q "^LEFTOVER_PROCESS=$BPID 还在跑：sh -c" && echo "$L1" | grep -qx 'LEFTOVERS=1' && echo "$L2" | grep -q "^LEFTOVER_PROCESS=$BPID 已结束" \
+    && wait_for 10 group_gone "$BPID" && $SH leftovers 57-1-bg | grep -qx 'LEFTOVERS=0' \
+    && ok "K57a bg records the command, leftovers lists it, --stop ends the whole group" || { bad "K57a"; echo "$L1"; echo "$L2"; }
+mkdir -p "$TMP/dockbin"; cat > "$TMP/dockbin/docker" <<'EOF'
+#!/bin/sh
+case "$*" in *--format*) printf 'duo-e2e-571w-db-1\tduo-e2e-571w\nother-db\tother\n' ;; esac
+EOF
+chmod +x "$TMP/dockbin/docker"
+printf "story_env_names: ['duo-e2e-{epic}{seq}*']\n" >> .claude/harness/parallel.yaml
+OUT="$(PATH="$TMP/dockbin:$PATH" $SH leftovers 57-1-bg --stop)"
+echo "$OUT" | grep -qx 'LEFTOVER_CONTAINER=duo-e2e-571w-db-1（compose 项目 duo-e2e-571w）' && echo "$OUT" | grep -q 'docker compose -p duo-e2e-571w down' \
+    && ! echo "$OUT" | grep -q other-db && ok "K57b containers named after the story are listed with the command to stop them, not stopped" || { bad "K57b"; echo "$OUT"; }
+cfg_drop story_env_names
+
+echo "== K61: detached launch, worker repairs a failed merge verification, empty flaky excerpts (issue #61)"
+grep -q '^story_dependencies:' "$ART/sprint-status.yaml" || printf 'story_dependencies:\n' >> "$ART/sprint-status.yaml"
+grep -q '^epic_barrier:' .claude/harness/parallel.yaml || echo 'epic_barrier: false' >> .claude/harness/parallel.yaml
+add_stories 61-1-det 61-2-rep
+git add -A >/dev/null; git commit -qm "fixture: issue 61 stories"
+SLOWFAKE="$TMP/slow-claude"
+printf '#!/usr/bin/env bash\necho $$ > "%s/k61.pid"\nwhile [ ! -f "%s/k61.go" ]; do sleep 0.1; done\nexec "%s"\n' "$TMP" "$TMP" "$FAKE" > "$SLOWFAKE"; chmod +x "$SLOWFAKE"
+cfg_set claude_bin "'$SLOWFAKE'"
+$SH prepare 61-1-det >/dev/null
+( unset SUPERH_NO_DETACH; exec python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' $SH launch 61-1-det > "$TMP/k61.out" ) &
+wait_for 20 test -s "$TMP/k61.pid" || bad "K61 setup: worker never started"
+FP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["follower"]["pid"])' "$LANES/61-1-det.proc.json")"
+T1="$($SH tick | jget '"61-1-det" in d["orphaned"]')"
+kill -KILL -- "-$FP" 2>/dev/null || kill -KILL "$FP"     # what ending the Bash call does: the caller's whole group
+wait_for 5 group_gone "$FP"
+T2="$($SH tick | jget '"61-1-det" in d["orphaned"] and "61-1-det" in d["running"]')"
+$SH watch 61-1-det --interval 0.2 > "$TMP/k61.watch" & WP=$!
+wait_for 10 test -s "$LANES/61-1-det.watch.json"
+T3="$($SH tick | jget '"61-1-det" in d["orphaned"]')"
+touch "$TMP/k61.go"; wait $WP
+grep -qx 'STAGE=ready' "$TMP/k61.watch" && LO="$(sed -n 's/^LAUNCH_OUTPUT=\([^（]*\).*/\1/p' "$TMP/k61.watch")" && grep -qx 'STAGE=ready' "$LO" \
+    && [ "$T1 $T2 $T3" = "False True False" ] \
+    && ok "K61a the launching call is killed: the worker finishes, tick lists the lane as orphaned, watch wakes up with the output file" \
+    || { bad "K61a orphaned=$T1/$T2/$T3"; cat "$TMP/k61.watch"; cat "$TMP/k61.out"; }
+cfg_set claude_bin "'$FAKE'"
+OUT="$(unset SUPERH_NO_DETACH; $SH integrate 61-1-det)"; RC=$?
+[ $RC -eq 0 ] && echo "$OUT" | grep -qx 'STATUS=ok' && [ "$(lane_get 61-1-det 'd["phase"], "op" in d')" = "('merged', False)" ] \
+    && OUT="$(unset SUPERH_NO_DETACH; $SH integrate 61-9-none)"; [ $? -eq 1 ] && echo "$OUT" | grep -q '^STATUS=halt' \
+    && ok "K61b a detached integrate passes output and exit code through" || { bad "K61b rc=$RC"; echo "$OUT"; }
+lane_edit 61-1-det 'd["phase"] = "done"'
+cfg_set verify_when always
+cfg_set verify_command "'echo checking; test -f src/fixed-61.txt || { echo tracing callsite cached as never; exit 101; }'"
+ready_lane 61-2-rep || bad "K61 setup 61-2-rep"
+OUT="$($SH integrate 61-2-rep)"; RC=$?
+VLOG="$(echo "$OUT" | sed -n 's/^VERIFY_LOG=//p')"
+[ $RC -eq 1 ] && echo "$OUT" | grep -qx 'HOLD_KIND=verify' && echo "$OUT" | grep -qx 'REPAIR_LEFT=2' && grep -q 'cached as never' "$VLOG" \
+    && $SH tick | jget '[a["takeover"] for a in d["attention"] if a["key"]=="61-2-rep"][0]' | grep -q 'resume 61-2-rep --note' \
+    && ok "K61c a failed merge verification keeps its whole output, the takeover names resume" || { bad "K61c rc=$RC"; echo "$OUT"; }
+cfg_set verify_when rebased
+OUT="$($SH resume 61-2-rep --note '只改测试')"; RC=$?
+$SH launch 61-2-rep >/dev/null
+PR="$(cat "$LANES/../logs/61-2-rep.attempt-2.prompt.md")"
+[ $RC -eq 0 ] && echo "$OUT" | grep -qx 'REPAIR=verify 1/2' && [ "$(git show "story/61-2-rep:$ART/spec-61-2-rep.md" | sed -n 's/^status: //p')" = done ] \
+    && echo "$PR" | grep -q '合流验证失败，先修它' && echo "$PR" | grep -q 'tracing callsite cached as never' && echo "$PR" | grep -q '调度者给的要点：只改测试' \
+    && ok "K61d resume hands it back to a worker with the failure, the log and the note; the spec stays done" || { bad "K61d rc=$RC"; echo "$OUT"; echo "$PR" | tail -20; }
+echo ok > "$TMP/wt/61-2-rep/src/fixed-61.txt"; git -C "$TMP/wt/61-2-rep" add -A; git -C "$TMP/wt/61-2-rep" commit -qm "fix(61-2-rep): test"
+(cd "$TMP/wt/61-2-rep" && SUPERH_ATTEMPT=2 $SH report 61-2-rep --status ready --summary fixed >/dev/null)
+OUT="$($SH integrate 61-2-rep)"; RC=$?
+[ $RC -eq 0 ] && echo "$OUT" | grep -qx 'VERIFY_REASON=repair' && echo "$OUT" | grep -qx 'VERIFY=passed' && [ "$(lane_get 61-2-rep '"repair" in d')" = False ] \
+    && ok "K61e after the repair verify_command runs whatever verify_when says" || { bad "K61e rc=$RC"; echo "$OUT"; }
+lane_edit 61-2-rep 'd["phase"] = "held"; d["hold_kind"] = "verify"; d["repairs"] = 2'
+OUT="$($SH resume 61-2-rep --note again)"; RC=$?
+[ $RC -eq 1 ] && echo "$OUT" | grep -q '已经让 worker 修过 2 次' && ok "K61f two repairs per lane, then a person" || { bad "K61f rc=$RC"; echo "$OUT"; }
+lane_edit 61-2-rep 'd["phase"] = "done"; d.pop("hold_kind")'
+cfg_set verify_command "''"
+: > "$TMP/empty.txt"
+OUT="$($SH flaky 61-2-rep --test T1 --excerpt-file "$TMP/empty.txt")"; RC=$?
+N0="$($SH flaky --list --json | jget 'len([i for i in d["items"] if i["key"]=="61-2-rep"])')"
+OUT2="$($SH flaky 61-2-rep --test T1 --no-excerpt '日志已删')"
+[ $RC -eq 1 ] && [ "$N0" = 0 ] && echo "$OUT" | grep -q '摘录是空的' && echo "$OUT2" | grep -qx 'STATUS=ok' \
+    && $SH flaky --list --json | jget '[i["excerpt"] for i in d["items"] if i["key"]=="61-2-rep"][0]' | grep -q '没有摘录：日志已删' \
+    && $SH flaky 61-2-rep --test T2 | grep -q '^WARN=没有给失败输出摘录' \
+    && ok "K61g an empty excerpt is refused; --no-excerpt says why there is none" || { bad "K61g rc=$RC n=$N0"; echo "$OUT"; echo "$OUT2"; }
+
+echo "== K63: release stories wait for the codex catch-up, ready means closed out (issue #63)"
+grep -q '^story_dependencies:' "$ART/sprint-status.yaml" || printf 'story_dependencies:\n' >> "$ART/sprint-status.yaml"
+grep -q '^epic_barrier:' .claude/harness/parallel.yaml || echo 'epic_barrier: false' >> .claude/harness/parallel.yaml
+cfg_set max_slots 9
+add_stories 63-2-release 63-1-work
+printf '{"reason": "stalled"}' > "$ART/63-0-old.codex-skipped.json"
+git add -A >/dev/null; git commit -qm "fixture: issue 63"
+HCFG=.claude/harness/harness-project-config.yaml; cp "$HCFG" "$TMP/hcfg.k63"
+printf "codex_gate_stories: ['*-release']\n" >> "$HCFG"
+T="$($SH tick)"
+[ "$(echo "$T" | jget 'd["codex_story_gate"]["mode"], "63-2-release" in d["launch"], d["codex_story_gate"]["missing"]')" = "('warn', True, ['63-0-old'])" ] \
+    && ok "K63a warn: the release story still launches, tick names the missing codex reviews" || { bad "K63a"; echo "$T" | jget 'd["codex_story_gate"], d["launch"]'; }
+printf "codex_skip_gate: 'block'\n" >> "$HCFG"
+T="$($SH tick)"
+[ "$(echo "$T" | jget '"63-1-work" in d["launch"], "63-2-release" in d["launch"], d["codex_story_gate"]["stories"]')" = "(True, False, ['63-2-release'])" ] \
+    && cfg_set max_slots "$(($(echo "$T" | jget 'd["slots"]["busy"]') + 1))" && [ "$($SH tick | jget 'd["launch"]')" = "['63-1-work']" ] \
+    && cfg_set max_slots 9 \
+    && ok "K63b block: it is held back and takes no slot, other stories are launched" || { bad "K63b"; echo "$T" | jget 'd["codex_story_gate"], d["launch"]'; }
+git rm -q "$ART/63-0-old.codex-skipped.json"; git commit -qm "caught up"
+[ "$($SH tick | jget '"63-2-release" in d["launch"], d["codex_story_gate"]')" = "(True, None)" ] && ok "K63c caught up → released" || bad "K63c"
+cp "$TMP/hcfg.k63" "$HCFG"
+ready_lane 63-1-work || bad "K63 setup 63-1-work"
+W="$TMP/wt/63-1-work"
+sed -i 's/^followup_review_recommended: false$/followup_review_recommended: true/' "$W/$ART/spec-63-1-work.md"
+printf '\n## Tasks & Acceptance\n\n- [ ] one\n- [x] two\n' >> "$W/$ART/spec-63-1-work.md"
+git -C "$W" commit -qam "spec"
+rep() { (cd "$W" && $SH report 63-1-work --status ready --summary done "$@"); }
+A="$(rep)"; git tag harness/63-1-work/followup "$(git -C "$W" rev-parse HEAD)"; B="$(rep)"; C="$(rep --unchecked-note '第一条挪走了')"
+echo "$A" | grep -q '^REASON=.*没有 harness/63-1-work/followup tag' && echo "$B" | grep -q '^REASON=.*还有 1/2 个勾选框没勾' && echo "$C" | grep -qx 'STATUS=ok' \
+    && $SH integrate 63-1-work >/dev/null && $SH postmerge 63-1-work | grep -qx "BUILD_SYNC_ARGS=--accept-unchecked '第一条挪走了'" \
+    && ok "K63d ready is refused while the follow-up or tasks are open; the note reaches build-sync" || { bad "K63d"; echo "$A"; echo "$B"; echo "$C"; $SH postmerge 63-1-work; }
+lane_edit 63-1-work 'd["phase"] = "done"'
 
 echo
 echo "superh_test: PASS=$PASS FAIL=$FAIL"

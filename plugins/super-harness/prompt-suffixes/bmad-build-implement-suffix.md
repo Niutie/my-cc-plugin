@@ -63,6 +63,13 @@ risky」里说明，由 bmad-build-auto 的 review 归入 spec frontmatter `defe
   - **关联**：FU-A.B.C / ADR-N（可省）
 ```
 
+### 后台命令和一次性环境（issue #57）
+
+要在后台跑的命令（开发服务器、`dev/up.sh` 起的一次性环境之类）用
+`python3 .claude/harness/scripts/superh.py bg <story key> -- <命令>` 起，不要用 `&`、`nohup`
+或后台 Bash。它会登记进程，收尾时能一起结束。返回之前跑
+`superh.py leftovers <story key> --stop`，自己起的容器和 compose 项目自己停掉。
+
 ### 严格禁止
 
 - **不要**用 inline 后缀 `— Resolved by Story X.Y (date): ...` 拼接（schema v1

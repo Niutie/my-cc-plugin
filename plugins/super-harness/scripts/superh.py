@@ -102,6 +102,7 @@ import shutil  # noqa: E402
 import signal  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
+import traceback  # noqa: E402
 import time  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -138,6 +139,10 @@ STUCK_STAGES = ("blocked", "failed", "held", "conflict")
 # How many times a worker may reopen its own spec (pipeline.md §3.3) per story.
 REOPEN_LIMITS = {"decision": 2, "transient": 1}
 SPEC_STATUSES = ("draft", "ready-for-dev", "in-progress", "in-review")
+# issue #61: hold_kinds a worker can repair in its own lane (`resume --note`), and how
+# many times per lane before it is the person's.
+REPAIR_KINDS = ("verify", "build-verify")
+MAX_REPAIRS = 2
 LOCK_FILE = "dispatcher.lock"
 # issue #31: what a full disk prints. cargo: "No space left on device (os error 28)";
 # Python: "[Errno 28] No space left on device"; node / libuv: "ENOSPC".
@@ -190,13 +195,14 @@ DEFAULT_CONFIG = {
     # issue #34：内存。可用内存低于 mem_min_available_gb 时不派发新 lane；0 = 不检查
     "mem_min_available_gb": "auto",      # auto = MemTotal 的 10%，最多 4G
     "build_slots": 0,                    # build-slot 同一时间最多给几路；0 = 不限（build-slot 直接运行命令）
+    "story_env_names": [],               # story 起的一次性容器 / compose 项目的名字，如 'duo-e2e-{epic}{seq}*'（issue #57）
     "build_slot_wait_min": 60,           # 等令牌超过这么久，build-slot 不运行命令、退出码 75；0 = 一直等
     # issue #35：几路共用的递增编号（数据库迁移等）。合流时撞号就把本路新建的文件顺延
     "sequences": {},                     # 名字 → glob（相对仓库根目录）
     "sequence_patterns": {},             # 名字 → 正则，第 1 组是编号；默认 ^(\d+)
     "sequence_renumber_command": "",     # 顺延之后在 lane worktree 里执行，改项目里引用编号的地方
     # issue #36：git 子模块。指针冲突时脚本在子模块里合并两边，ff 之后 submodule update
-    "submodules": {},                    # 子模块路径 → 主线分支，或 {branch, push, branch_prefix}（issue #41）
+    "submodules": {},                    # 子模块路径 → 主线分支，或 {branch, push, branch_prefix, advance}（issue #41、#55）
     "submodule_manifests": {},           # 子模块路径 → [记录子模块提交号的文件]
     "submodule_manifest_command": "",    # 改兼容清单的命令；留空 = 把文件里的旧提交号换成合并结果
     "submodule_check_command": "",       # 自动合并子模块之后在 lane worktree 里执行（例如清单校验）
@@ -228,8 +234,14 @@ def now_iso() -> str:
 GIT_PATH_OPTS = ("-c", "core.quotePath=false")
 
 
-def git(args, cwd=None, env=None, check=False):
-    r = subprocess.run(["git", *GIT_PATH_OPTS, *args], cwd=cwd, env=env, capture_output=True, text=True)
+def git(args, cwd=None, env=None, check=False, raw=False):
+    """raw=True: stdout stays bytes, for content that is written back somewhere.
+    Otherwise undecodable bytes become U+FFFD: a diffstat cuts long paths to `...`
+    by bytes, possibly in the middle of a Chinese character (issue #52)."""
+    r = subprocess.run(["git", *GIT_PATH_OPTS, *args], cwd=cwd, env=env, capture_output=True)
+    r.stderr = r.stderr.decode("utf-8", "replace")
+    if not raw:
+        r.stdout = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
     if check and r.returncode != 0:
         raise SystemExit(f"STATUS=halt\nREASON=git {' '.join(args)} failed: {r.stderr.strip()}")
     return r
@@ -349,7 +361,58 @@ def proc_matches(pid, start, hints=()) -> bool:
 
 def op_record(name: str) -> dict:
     pid = os.getpid()
-    return {"name": name, "pid": pid, "pid_start": proc_start_time(pid), "started_at": now_iso()}
+    rec = {"name": name, "pid": pid, "pid_start": proc_start_time(pid), "started_at": now_iso()}
+    fol = _follower()
+    if fol:
+        rec["follower"] = fol
+    return rec
+
+
+# issue #61: the dispatcher starts launch / integrate as a background Bash call, and
+# Claude Code ends such a call (the whole process group) after its time limit, 30
+# minutes by default. The worker died with it. These commands therefore run in a session
+# of their own, writing to a file; the process the dispatcher started only copies that
+# file to its stdout and passes the exit code on. When only the copier is killed, the
+# work goes on: tick lists the lane under `orphaned` and `watch` wakes the dispatcher.
+DETACHED_CMDS = ("launch", "integrate")
+
+
+def _follower():
+    pid = os.environ.get("SUPERH_FOLLOWER_PID") or ""
+    return {"pid": int(pid), "pid_start": proc_start_time(int(pid))} if pid.isdigit() else None
+
+
+def _unfollowed(rec) -> bool:
+    """A detached run (op / proc record) whose copier is gone: nobody will be told when it ends."""
+    fol = (rec or {}).get("follower")
+    return bool(fol) and not proc_matches(fol.get("pid"), fol.get("pid_start"), ("superh",))
+
+
+def _run_detached(ctx, a, argv) -> int:
+    ctx.logs.mkdir(parents=True, exist_ok=True)
+    out = ctx.logs / f"{a.key}.{a.cmd}.out"
+    env = dict(os.environ, SUPERH_DETACHED="1", SUPERH_FOLLOWER_PID=str(os.getpid()), SUPERH_OUTPUT_FILE=str(out),
+               SUPERH_LOCK_PID=str(lock_owner()["pid"]))
+    with open(out, "wb") as f:
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), *argv], stdin=subprocess.DEVNULL, stdout=f,
+                             stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    try:
+        with open(out, "rb") as f:
+            while True:
+                ended = p.poll() is not None
+                chunk = f.read()
+                if chunk:
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                elif ended:
+                    break
+                else:
+                    time.sleep(0.2)
+    except KeyboardInterrupt:
+        # somebody at a terminal: the work does not stop with this process
+        print(f"\n{a.cmd} {a.key} 还在后台跑（pid {p.pid}），输出在 {out}。要停掉它：kill -TERM -- -{p.pid}", file=sys.stderr)
+        return 130
+    return p.returncode if p.returncode >= 0 else 128 - p.returncode
 
 
 def op_live(op) -> bool:
@@ -588,7 +651,9 @@ def lock_owner() -> dict:
         pid = None
     kind = "claude"
     if not pid or not pid_alive(pid):
-        pid, kind = os.getsid(0), "session"
+        # a detached run has a session of its own; the lock belongs to the one that started it
+        own = os.environ.get("SUPERH_LOCK_PID") or ""
+        pid, kind = (int(own) if own.isdigit() and os.environ.get("SUPERH_DETACHED") else os.getsid(0)), "session"
     return {"pid": pid, "start": proc_start_time(pid), "kind": kind}
 
 
@@ -710,8 +775,9 @@ def _parse_quoted(v: str):
 
 
 def _split_flow(inner: str) -> list:
-    """Split a flow sequence body on commas that are not inside quotes."""
-    parts, cur, q, i = [], [], None, 0
+    """Split a flow sequence body on commas that are not inside quotes or a nested
+    `{...}` / `[...]`."""
+    parts, cur, q, i, depth = [], [], None, 0, 0
     while i < len(inner):
         c = inner[i]
         if q:
@@ -726,10 +792,16 @@ def _split_flow(inner: str) -> list:
                 continue
             if c == q:
                 q = None
-        elif c in ("'", '"') and not "".join(cur).strip():
+        elif c in ("'", '"') and not "".join(cur).strip().split(":")[-1].strip():
             q = c
             cur.append(c)
-        elif c == ",":
+        elif c in "{[":
+            depth += 1
+            cur.append(c)
+        elif c in "}]":
+            depth -= 1
+            cur.append(c)
+        elif c == "," and depth <= 0:
             parts.append("".join(cur))
             cur = []
         else:
@@ -870,7 +942,7 @@ def load_config(path: Path) -> dict:
             cfg[k] = max(0, int(cfg.get(k) if cfg.get(k) is not None else dflt))
         except (TypeError, ValueError):
             cfg[k] = dflt
-    for k in ("copy_paths", "link_paths"):
+    for k in ("copy_paths", "link_paths", "story_env_names"):
         if not isinstance(cfg.get(k), list):
             cfg[k] = []
     if not isinstance(cfg.get("deps_overrides"), dict):
@@ -914,8 +986,15 @@ def load_config(path: Path) -> dict:
         if not path or not br:
             continue
         subs[path] = br
+        adv = o.get("advance") if isinstance(o.get("advance"), dict) else {}
         opts[path] = {"branch": br, "push": str(o.get("push") or "").strip(),
                       "branch_prefix": str(o.get("branch_prefix") or "").strip()}
+        if adv:
+            # issue #55: a non-bare repository on this machine that has the target
+            # branch checked out cannot be pushed to; it is fast-forwarded in place
+            opts[path].update(advance_mode=str(adv.get("mode") or "local-ff").strip(),
+                              advance_repo=str(adv.get("repo") or "").strip(),
+                              advance_branch=str(adv.get("branch") or br).strip())
     cfg["submodules"], cfg["submodule_opts"] = subs, opts
     v = cfg.get("submodule_manifests")
     cfg["submodule_manifests"] = {
@@ -2421,7 +2500,15 @@ def cmd_flaky(ctx, a):
         except OSError as e:
             excerpt = f"(读 {a.excerpt_file} 失败：{e})"
     lines = [ln for ln in excerpt.splitlines() if ln.strip()]
+    if not lines and (a.excerpt_file or a.excerpt) and not a.no_excerpt:
+        # issue #61: a grep that matched nothing left a 0-byte file, and the record had
+        # no evidence; the caller still has the log now, the retro won't
+        die(f"失败输出摘录是空的（{'--excerpt-file ' + a.excerpt_file if a.excerpt_file else '--excerpt'}），没有记账",
+            "HINT=从测试日志里重新摘出失败那几行再跑一次本命令；日志确实没留下来，就去掉 --excerpt / --excerpt-file，"
+            "加 --no-excerpt \"<为什么没有>\"")
     excerpt = "\n".join(lines[-20:])[-2000:]
+    if not lines:
+        excerpt = f"（没有摘录：{a.no_excerpt.strip()}）" if a.no_excerpt.strip() else ""
     load = _loadavg()
     if a.load:
         try:
@@ -2440,6 +2527,8 @@ def cmd_flaky(ctx, a):
         write_json(ctx.state / FLAKY_FILE, d)
     print("STATUS=ok")
     print(f"KEY={key}")
+    if not excerpt:
+        print("WARN=没有给失败输出摘录，事后只能回日志里找原因；用 --excerpt-file 重新记一次更好")
     for tname in tests:
         print(f"FLAKY={tname}")
     print(f"LOADAVG={'/'.join(str(x) for x in (load or [])) or '?'}")
@@ -2490,7 +2579,7 @@ def cmd_keep_patch(ctx, a):
         env = dict(os.environ, GIT_INDEX_FILE=tmp_idx)
         git(["add", "-A"], cwd=wt, env=env)
         excl = [f":(exclude){ctx.artifacts_rel().rstrip('/')}/spec-*"]
-        r = git(["diff", "--cached", "--binary", base, "--", ".", *excl], cwd=wt, env=env)
+        r = git(["diff", "--cached", "--binary", base, "--", ".", *excl], cwd=wt, env=env, raw=True)
         names = git(["diff", "--cached", "--name-only", base, "--", ".", *excl], cwd=wt, env=env).stdout.split()
     finally:
         try:
@@ -2702,9 +2791,11 @@ def _worker_child_alive(ctx, proc) -> bool:
 SH_CMD = "python3 .claude/harness/scripts/superh.py"
 _REINTEGRATE = "，然后回主 worktree 跑 " + SH_CMD + " integrate {key}"
 HOLD_HINTS = {
-    "verify": "cd {wt}，修好 verify_command 报的问题并 commit" + _REINTEGRATE,
+    "verify": ("cd {wt}，修好 verify_command 报的问题并 commit" + _REINTEGRATE + "。没人值守时让 worker 修：" + SH_CMD +
+               " resume {key} --note \"<要点>\"，它会带着失败输出重新启动，修完照常合流（每路最多 "
+               + str(MAX_REPAIRS) + " 次）"),
     "build-verify": ("cd {wt} && python3 .claude/harness/scripts/harness-commit.py build-verify {key}，"
-                     "按输出修好并 commit" + _REINTEGRATE),
+                     "按输出修好并 commit" + _REINTEGRATE + "；也可以 " + SH_CMD + " resume {key} --note \"<要点>\" 让 worker 修"),
     "lane-dirty": "cd {wt} && git status，把多出来的文件提交、删掉或加进 .gitignore" + _REINTEGRATE,
     "rebase": ("cd {wt} && git status，rebase 卡住了：手工处理（解决后 git add，"
                "再 GIT_EDITOR=true git rebase --continue）" + _REINTEGRATE),
@@ -2942,10 +3033,17 @@ def cmd_tick(ctx, _a):
     orphaned = []
     for k in running:
         proc = read_json(ctx.lane_path(k, "proc")) or {}
-        if proc.get("exit_code") is None and not proc_matches(proc.get("pid"), proc.get("pid_start"), ("superh",)):
+        if proc.get("exit_code") is None and (_unfollowed(proc) or not proc_matches(
+                proc.get("pid"), proc.get("pid_start"), ("superh",))):
             w = read_json(ctx.lane_path(k, "watch")) or {}
             if not (w.get("attempt") == proc.get("attempt") and proc_matches(w.get("pid"), w.get("pid_start"), ("superh",))):
                 orphaned.append(k)
+    for k in live_integrate:
+        op = lanes[k]["op"]
+        w = read_json(ctx.lane_path(k, "watch")) or {}
+        if _unfollowed(op) and not (w.get("op_pid") == op.get("pid")
+                                    and proc_matches(w.get("pid"), w.get("pid_start"), ("superh",))):
+            orphaned.append(k)
     merged = [k for k, l in lanes.items() if l.get("phase") == "merged"]
     attention = []
     for k, (s, d) in stages.items():
@@ -2981,6 +3079,11 @@ def cmd_tick(ctx, _a):
     busy = len(running) + len(queued) + len(reprepare) + len(live_prepare)
     free = max(0, ctx.config["max_slots"] - busy)
     ready = [r["key"] for r in rows if r["state"] == "ready"]
+    # issue #63: a release story held for the codex catch-up doesn't take a slot from others
+    skipped = codex_skipped(ctx, rows)
+    cgate = codex_story_gate(ctx, skipped, reprepare + ready + queued)
+    held_release = set(cgate["stories"]) if cgate and cgate["mode"] == "block" else set()
+    ready = [k for k in ready if k not in held_release]
     # two ready stories that declare the same resource never start together
     taken = set().union(*(story_resources(ctx.config, k) for k in reprepare)) if reprepare else set()
     picked = []
@@ -3000,6 +3103,7 @@ def cmd_tick(ctx, _a):
     # issue #39: retro_gate=block is checked before every launch, not only when an epic starts
     gate = retro_gate_plan(ctx, lanes, stages, reprepare + picked, queued)
     gate_out = set(gate["held"] + gate["regate"]) if gate else set()
+    gate_out |= held_release
     # an interrupted prepare already holds its slot; prepare rolls it back and redoes it
     launch = [] if quota_hold or post_epic or disk_low or mem_hold or rate_hold else \
         [k for k in reprepare + picked if k not in gate_out]
@@ -3051,6 +3155,8 @@ def cmd_tick(ctx, _a):
         nxt = "rate-retry"
     elif gate and gate["regate"]:
         nxt = "regate"
+    elif cgate and cgate["mode"] == "block" and not main_busy and not quota_hold and not (launch or queued_out):
+        nxt = "codex-catchup"
     elif (launch or queued_out) and not quota_hold and not post_epic and not disk_low and not mem_low:
         nxt = "launch"
     elif mem_waiting and not quota_hold and not _mem_wait_live(ctx):
@@ -3114,7 +3220,8 @@ def cmd_tick(ctx, _a):
         "decisions_pending": [r["id"] for r in _pending(ctx)],
         "flaky_repeat": flaky_repeats(ctx),
         # issue #44: codex reviews skipped and not caught up yet (retro gate: run.md §5)
-        "codex_skipped": codex_skipped(ctx, rows),
+        "codex_skipped": skipped,
+        "codex_story_gate": cgate,
         "submodule_warn": sub_warn,
         "problems": problems,
     }, ensure_ascii=False, indent=2))
@@ -3240,7 +3347,7 @@ def cmd_board(ctx, a):
     # issue #45: what merged lanes left for the epic retro (until it is done), and
     # epic_verify_command results of this run that did not pass
     left = [(k, n) for k, l in sorted(lanes.items()) if l.get("phase") in ("merged", "done")
-            and epics.get(f"epic-{epic_of(k)}-retrospective", "done") != "done" for n in _lane_merge_notes(l)]
+            and epics.get(f"epic-{epic_of(k)}-retrospective", "done") != "done" for n in _lane_merge_notes(l) + _deferred_notes(ctx, l)]
     since = ctx.run_info().get("started_at") or ""
     for e, r in sorted(_epic_verify_state(ctx)["results"].items()):
         if r.get("status") not in ("passed", "skipped-unset", "not-run") and str(r.get("at") or "") >= since:
@@ -3624,7 +3731,8 @@ def _worker_submodule_note(ctx, lane) -> str:
         if path in subs:
             push = _sub_opt(ctx, path, "push")
             lines.append(f"- `{path}`：prepare 已经从主 worktree 的子模块仓库初始化，检出在本路分支 `{br}`。主线 `{subs[path]}` "
-                         f"由 integrate 合流时快进{f'，并推到 `{push}`' if push else ''}。")
+                         f"由 integrate 合流时快进{f'，并推到 `{push}`' if push else ''}"
+                         f"{'，本机的上游仓库也由它快进' if _sub_opt(ctx, path, 'advance_mode') else ''}。")
         else:
             lines.append(f"- `{path}`：parallel.yaml 没有列出，本路分支用 `{br}`（在子模块里 `git switch -c {br}`），"
                          "主线在合流之后由人处理。")
@@ -3662,6 +3770,27 @@ def _runtime_notes(ctx, lane, attempt) -> str:
             f"兑现了 retro 项，用 `superh.py regate` 把这一路 rebase 到 sprint 分支（`{str(rg.get('onto'))[:12]}`），"
             "放回了没提交的改动，`harness/<KEY>/start` 和 spec 的 `baseline_revision` 也挪好了。harness-state 给出 "
             "`build-verify` 而工作区不干净时，按 pipeline.md §3.3 (c) 的「续作」先补上 Finalize 的提交，再接着验收。")
+    rp = lane.get("repair") or {}
+    if rp:
+        cmd = str(ctx.config.get("verify_command") or "").strip()
+        tail = ""
+        try:
+            tail = "\n".join(Path(rp["log"]).read_text(encoding="utf-8", errors="replace").splitlines()[-40:])[-3000:]
+        except (OSError, KeyError):
+            pass
+        how = f"合流验证命令是 `{cmd}`" if rp.get("kind") == "verify" else \
+            f"验收命令是 `python3 .claude/harness/scripts/harness-commit.py build-verify {lane['key']}`"
+        out.append(
+            f"**合流验证失败，先修它**（issue #61）：这一路 B0 到 B3 都做完了，合流时没通过（{rp.get('reason')}）。{how}，"
+            f"完整输出在 `{rp.get('log')}`，末尾见下。这一次只做修复，harness-state 给出 `sync` 也先不要回报：\n"
+            "1. 读完整输出，派一个 general-purpose 子 agent 修（prompt 带上失败输出、spec 路径和下面的要点，末尾接 "
+            "`harness-prompt-suffix.py 4 --file` 的输出，description 写 `<KEY> verify repair`）。只改让验证失败的地方，不改验收标准，"
+            "不删用例、不放宽断言来让它通过。\n"
+            "2. 在 lane worktree 里重跑失败的命令，通过后在 spec `## Auto Run Result` 之后加一节「### 合流验证失败的修复」，"
+            "写明原因、改了什么、重跑结果；然后 `git add -- <改过的文件>`，`git commit -m \"fix(<KEY>): <一句话>\"`。\n"
+            "3. 跑 `build-verify`，`STATUS=ok` 且工作区干净后回报 `ready`。判断不是这一路的问题、或者修不好，回报 `blocked` 写明依据。\n"
+            + ("调度者给的要点：" + "；".join(rp["notes"]) + "\n" if rp.get("notes") else "")
+            + ("```text\n" + tail.replace("```", "~~~") + "\n```" if tail else ""))
     sub_note = _worker_submodule_note(ctx, lane)
     if sub_note:
         out.append(sub_note)
@@ -3869,13 +3998,15 @@ def cmd_launch(ctx, a):
     configured = str(ctx.config.get("worker_model") or "")
     proc_rec = {"key": key, "attempt": attempt, "pid": os.getpid(), "pid_start": proc_start_time(os.getpid()),
                 "started_at": now_iso(), "session_id": None, "exit_code": None, "log": f"{stem}.stream.jsonl",
+                "follower": _follower(), "output": os.environ.get("SUPERH_OUTPUT_FILE") or "",
                 "model_config": configured or f"(跟随 settings：{_settings_model() or '默认'})"}
     write_json(ctx.lane_path(key, "proc"), proc_rec)
 
     env = {k: v for k, v in os.environ.items() if not k.startswith(SCRUB_ENV_PREFIXES)}
     env.update(SUPERH_KEY=key, SUPERH_ATTEMPT=str(attempt), SUPERH_WORKTREE=str(wt),
                SUPERH_MAIN_ROOT=str(ctx.root), SUPERH_BUILD_SLOTS=str(_build_slot_count(ctx)))
-    env.pop("SUPERH_BUILD_SLOT", None)
+    for k in ("SUPERH_BUILD_SLOT", "SUPERH_DETACHED", "SUPERH_FOLLOWER_PID", "SUPERH_OUTPUT_FILE", "SUPERH_LOCK_PID"):
+        env.pop(k, None)
     cmd = [claude, "-p", "--output-format", "stream-json", "--verbose",
            "--permission-mode", str(ctx.config.get("worker_permission_mode") or "default")]
     if ctx.config.get("worker_model"):
@@ -3993,6 +4124,7 @@ def cmd_launch(ctx, a):
         _audit_suffix_decisions(ctx, key, proc_rec["suffix_missing"], attempt)
     _import_spec_decisions_lane(ctx, ctx.lane(key) or lane)
     _print_orphans(wt)
+    _leftovers(ctx, key, stop=True)   # the worker is gone, nobody reads their output any more
     return 0
 
 
@@ -4022,6 +4154,20 @@ def cmd_watch(ctx, a):
     exits, so the dispatcher, which runs this in the background, gets woken up.
     Returns at once when there is nothing to watch."""
     key = a.key
+    op = (ctx.lane(key) or {}).get("op") or {}
+    if op.get("name") == "integrate" and op_live(op):
+        # a detached integrate whose copier is gone (issue #61)
+        write_json(ctx.lane_path(key, "watch"), {"key": key, "op_pid": op.get("pid"), "pid": os.getpid(),
+                                                 "pid_start": proc_start_time(os.getpid()), "started_at": now_iso()})
+        while op_live(op):
+            time.sleep(max(0.2, float(a.interval)))
+        out = ctx.logs / f"{key}.integrate.out"
+        print("STATUS=ok")
+        print(f"LANE={key}")
+        print(f"STAGE={lane_stage(ctx, ctx.lane(key) or {'key': key})[0]}")
+        print(f"INTEGRATE_OUTPUT={out}")
+        print("NEXT=读 INTEGRATE_OUTPUT 里的完整输出，按 run.md §3 处理（没有 SUPERH_EXIT 行，按 STATUS= 判断）")
+        return 0
     proc = read_json(ctx.lane_path(key, "proc")) or {}
     if not proc or proc.get("exit_code") is not None:
         print("STATUS=ok")
@@ -4041,6 +4187,8 @@ def cmd_watch(ctx, a):
     print(f"LANE={key}")
     print(f"STAGE={stage}")
     print(f"DETAIL={detail}")
+    if proc.get("output"):
+        print(f"LAUNCH_OUTPUT={proc['output']}（launch 的完整输出，里面的 WARN=、ORPHAN_CONTAINER= 等行照 run.md §2 处理）")
     return 0
 
 
@@ -4065,6 +4213,12 @@ def cmd_report(ctx, a):
         print(f"REASON=codex 被跳过（{a.codex_skip_reason}）时 B3 follow-up review 必跑（pipeline.md §1 B3，"
               f"加对抗 reviewer 补位），但没有 harness/{key}/followup tag。先跑 B3，build-verify 通过、打好 tag 再回报 ready")
         return 1
+    if a.status == "ready" and wt.is_dir():
+        bad = _not_closed_out(ctx, key, wt, a.unchecked_note)
+        if bad:
+            print("STATUS=error")
+            print("REASON=" + bad)
+            return 1
     res = {"key": key, "attempt": attempt, "status": a.status, "summary": a.summary or "",
            "codex_skip_reason": a.codex_skip_reason or "", "followup_note": a.followup_note or "",
            "halt": halt[-8000:], "head": head, "reported_at": now_iso()}
@@ -4072,9 +4226,29 @@ def cmd_report(ctx, a):
         # issue #45: B1's tests did not all run; integrate runs verify_command whether rebased or not
         res["verify"] = "incomplete"
         res["verify_note"] = (a.verify_note or "")[-2000:]
+    if (a.unchecked_note or "").strip():
+        res["unchecked_note"] = a.unchecked_note.strip()[:1000]
     write_json(ctx.lane_path(key, "result"), res)
     print("STATUS=ok")
     return 0
+
+
+def _not_closed_out(ctx, key: str, wt: Path, unchecked_note: str) -> str:
+    """Why this lane is not `ready` yet although its spec is done (issue #63); the same
+    things harness-commit.py build-sync would stop on after the merge."""
+    rel = _lane_spec(ctx, key, wt)
+    if not rel or not (wt / rel).is_file():
+        return ""
+    hs = _harness_spec_mod()
+    if hs.parse_frontmatter(str(wt / rel)).get("followup_review_recommended") is True and not git(
+            ["rev-parse", "--verify", "--quiet", f"refs/tags/harness/{key}/followup"], cwd=ctx.root).stdout.strip():
+        return (f"{rel} 写着 followup_review_recommended: true，但没有 harness/{key}/followup tag。先按 pipeline.md §1 B3 跑 "
+                "follow-up review，build-verify 通过、打好 tag 再回报 ready")
+    todo, total = hs.unchecked_tasks(str(wt / rel)) if hasattr(hs, "unchecked_tasks") else (0, 0)
+    if todo and not (unchecked_note or "").strip():
+        return (f"{rel} 的 Tasks 还有 {todo}/{total} 个勾选框没勾。逐条核对：做完的勾上并提交，没做的补做；确实不做的，"
+                "回报时加 --unchecked-note \"<哪几条、为什么不做>\"")
+    return ""
 
 
 # --------------------------------------------------------------------- integrate
@@ -4660,6 +4834,43 @@ def _push_mainline(ctx, repo: Path, path: str, br: str, sha: str):
     return r.returncode == 0, (r.stderr or r.stdout).strip()[-300:]
 
 
+def _local_ff(ctx, repo: Path, path: str, br: str, sha: str):
+    """issue #55: `submodules.<path>.advance: {mode: local-ff, repo, branch}` — bring a
+    non-bare repository on this machine, with <branch> checked out, to the new mainline:
+    fetch from the submodule, merge --ff-only. Never forced, nothing pushed. None when not
+    configured, else (ok, what happened / which check failed)."""
+    mode = _sub_opt(ctx, path, "advance_mode")
+    if not mode:
+        return None
+    if mode != "local-ff":
+        return False, f"advance.mode 只支持 local-ff，现在是 {mode!r}"
+    tgt = _sub_opt(ctx, path, "advance_branch")
+    raw = _sub_opt(ctx, path, "advance_repo")
+    if not raw:
+        return False, "advance 没有写 repo"
+    dst = Path(raw).expanduser()
+    dst = dst if dst.is_absolute() else (ctx.root / dst).resolve()
+    if not dst.is_dir() or git(["rev-parse", "--is-inside-work-tree"], cwd=dst).stdout.strip() != "true":
+        return False, f"{dst} 不是检出着工作区的 git 仓库"
+    if git(["rev-parse", "--verify", "-q", f"refs/heads/{br}"], cwd=repo).stdout.strip() != sha:
+        return False, f"子模块的 {br} 不在 {sha[:12]} 上"
+    cur = git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=dst).stdout.strip()
+    if cur != tgt:
+        return False, f"{dst} 当前分支是 {cur or '（游离 HEAD）'}，不是 {tgt}"
+    old = git(["rev-parse", "HEAD"], cwd=dst).stdout.strip()
+    if old == sha:
+        return True, f"{dst} {tgt} 已经在 {sha[:12]}"
+    f = git([*SUB_FILE, "fetch", "-q", "--no-tags", str(repo), f"refs/heads/{br}"], cwd=dst)
+    if f.returncode != 0:
+        return False, f"在 {dst} 里 fetch 子模块失败：{(f.stderr or f.stdout).strip()[:200]}"
+    if git(["merge-base", "--is-ancestor", old, sha], cwd=dst).returncode != 0:
+        return False, f"{dst} 的 {tgt}（{old[:12]}）不是 {sha[:12]} 的祖先，不能快进"
+    m = git(["merge", "-q", "--ff-only", sha], cwd=dst)
+    if m.returncode != 0:
+        return False, f"{dst} 快进失败（工作区里有改动？）：{(m.stderr or m.stdout).strip()[:300]}"
+    return True, f"{dst} {tgt} {old[:12]} → {sha[:12]}"
+
+
 def _advance_mainline(ctx, lane, repo: Path, path: str, br: str, sha: str) -> bool:
     """Move the submodule mainline forward to the new gitlink, then push it when
     `push` is set. Failures are warnings on the lane (issue #40/#41), never a halt:
@@ -4677,9 +4888,15 @@ def _advance_mainline(ctx, lane, repo: Path, path: str, br: str, sha: str) -> bo
     if state == "ok":
         print(f"SUBMODULE_MAINLINE={path} {br} → {sha[:12]}")
     _sub_warn_clear(ctx, path, ("mainline",), lane)
+    loc = _local_ff(ctx, repo, path, br, sha)
+    if loc and loc[0]:
+        print(f"SUBMODULE_LOCAL_FF={path} {loc[1]}")
+        _sub_warn_clear(ctx, path, ("local-ff",), lane)
+    elif loc:
+        _sub_warn(lane, path, "local-ff", f"子模块 {path} 的 {br} 没能快进到本机仓库（只快进、不 force）：{loc[1]}")
     pushed = _push_mainline(ctx, repo, path, br, sha)
     if pushed is None:
-        return True
+        return not loc or loc[0]
     remote = _sub_opt(ctx, path, "push")
     if pushed[0]:
         print(f"SUBMODULE_PUSHED={path} {remote}/{br} → {sha[:12]}")
@@ -4966,6 +5183,12 @@ def cmd_submodule_advance(ctx, a):
         print(f"SUBMODULE_MAINLINE={path} {br} → {sha[:12]}" if state == "ok"
               else f"SUBMODULE_MAINLINE_SAME={path} {br} {sha[:12]}")
         _sub_warn_clear(ctx, path, ("mainline",))
+        loc = _local_ff(ctx, repo, path, br, sha)
+        if loc and loc[0]:
+            print(f"SUBMODULE_LOCAL_FF={path} {loc[1]}")
+            _sub_warn_clear(ctx, path, ("local-ff",))
+        elif loc:
+            halts.append(f"子模块 {path} 的 {br} 没能快进到本机仓库：{loc[1]}")
         pushed = _push_mainline(ctx, repo, path, br, sha)
         if pushed is not None:
             if pushed[0]:
@@ -5098,6 +5321,10 @@ def _emit_conflict(ctx, lane, wt, remaining) -> int:
     since = (prev or {}).get("onto") if prev and not same_rebase else (lane.get("base") or "")
     with_keys, with_commits = _conflict_with(ctx, lane, since, onto, remaining)
     hist[-1]["with"] = with_keys
+    stopped = git(["rev-parse", "--verify", "--quiet", "REBASE_HEAD"], cwd=wt).stdout.strip()
+    k = _commit_keys(ctx, f"{stopped}~1..{stopped}") if stopped else []
+    if k and not hist[-1].get("commit_key"):
+        hist[-1]["commit"], hist[-1]["commit_key"] = stopped, list(k[0][1])
     if same_rebase:
         fix, why = "person", "sprint 分支没动，还是上一次没解完的冲突（这次 rebase 已经交给过合流冲突子 agent）"
     elif attempt == 1:
@@ -5155,6 +5382,20 @@ def _rewritten(lane, sha: str):
     return None
 
 
+def _rebased_baseline(ctx, lane, rev: str) -> str | None:
+    """Where a baseline recorded before the rebase is now: the rewritten commit when
+    it was one of the lane's own, `onto` when it was the sprint commit the lane was
+    cut from (bmad-build-auto's usual baseline_revision). None: unchanged."""
+    moved = _rewritten(lane, rev)
+    if moved:
+        return moved
+    onto = lane.get("onto") or ""
+    if not lane.get("rebased") or not onto:
+        return None
+    full = git(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd=ctx.root).stdout.strip()
+    return onto if full and full != onto and _is_ancestor(ctx, full, onto) else None
+
+
 def _record_rewrites(ctx, lane, wt: Path):
     key, branch = lane["key"], lane["branch"]
     old = _commit_keys(ctx, f"{lane['base']}..{lane['orig_head']}")
@@ -5169,6 +5410,18 @@ def _record_rewrites(ctx, lane, wt: Path):
     rel = _lane_spec(ctx, key, wt)
     touched = []
     if rel and (wt / rel).is_file():
+        try:
+            old_bl = str(_harness_spec_mod().parse_frontmatter(str(wt / rel)).get("baseline_revision") or "").strip()
+        except (ImportError, AttributeError):
+            old_bl = ""
+        new_bl = _rebased_baseline(ctx, lane, old_bl) if old_bl else None
+        if new_bl:   # issue #48: a later codex-catchup / follow-up reads it as the review base
+            full = git(["rev-parse", "--verify", "--quiet", f"{old_bl}^{{commit}}"], cwd=ctx.root).stdout.strip()
+            res = _move_baseline(wt / rel, full or old_bl, new_bl)
+            if "→" in res:
+                print(f"SPEC_BASELINE_MOVED={res}")
+                touched.append(rel)
+    if rel and (wt / rel).is_file():
         text = (wt / rel).read_text(encoding="utf-8")
         # a table for an earlier onto (sprint branch moved, rebased again) is stale
         text_wo = re.sub(r"(?ms)^### 合流 rebase 后的提交对应（(?!sprint 分支 " + re.escape(onto12) + r"）).*?(?=^#{1,3} |\Z)",
@@ -5178,20 +5431,24 @@ def _record_rewrites(ctx, lane, wt: Path):
             rows = [f"### {title}", "",
                     f"合流时这一路被 rebase 到 sprint 分支的 {onto12} 上，下面这些提交换了 hash。"
                     "本文和 codex 报告里引用的旧 hash 按这张表找 sprint 分支上的提交（原文不改）。", ""]
-            # issue #45: commits whose changes the rebase altered (conflicts resolved inside them)
+            # issue #45: commits whose changes the rebase altered (conflicts resolved inside
+            # them); issue #52: which files, and the ones where only the ledger or the context moved
             changed = {c["old"] for c in lane.get("rewritten_changed") or []}
+            marks = _rewrite_marks(lane)
             if changed:
                 rows[-1:-1] = [f"其中 {len(changed)} 个提交在 rebase 时内容变了（冲突在 rebase 停下的地方解决，改动并进了"
                                "这些提交，单独的修补提交里看不到），最后一列标着「变了」。对比旧提交："
                                "`git range-diff <旧>~1..<旧> <新>~1..<新>`。"]
+            if marks:
                 rows += ["| lane 内的旧 hash | sprint 分支上的新 hash | 提交说明 | rebase 时内容 |", "|---|---|---|---|"]
             else:
                 rows += ["| lane 内的旧 hash | sprint 分支上的新 hash | 提交说明 |", "|---|---|---|"]
             for p in pairs:
-                mark = (" 变了 |" if p["old"] in changed else "  |") if changed else ""
+                mark = f" {marks.get(p['old'], '')} |" if marks else ""
                 rows.append(f"| {p['old'][:12]} | {p['new'][:12]} | {p['subject'].replace('|', '/')[:120]} |{mark}")
             write_atomic(wt / rel, _with_block(text, "\n".join(rows), inside_contract=False))
-            touched.append(rel)
+            if rel not in touched:
+                touched.append(rel)
     rep = f"{ctx.artifacts_rel().rstrip('/')}/{key}.codex-review.md"
     if (wt / rep).is_file():
         text = (wt / rep).read_text(encoding="utf-8")
@@ -5456,6 +5713,8 @@ def _worker_verify(ctx, lane) -> dict:
 
 def _verify_reason(ctx, lane) -> str:
     """Why verify_command runs for this lane ("" = it doesn't)."""
+    if lane.get("repair"):
+        return "repair"
     if (lane.get("worker_verify") or {}).get("status") == "incomplete":
         return "worker-incomplete"
     if lane.get("rebased"):
@@ -5486,17 +5745,48 @@ def _ledger_excludes(ctx) -> list:
     return out
 
 
-def _change_print(ctx, sha: str, excludes: list) -> str:
-    r = git(["diff-tree", "--no-commit-id", "-r", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-renames",
-             sha, "--", ".", *excludes], cwd=ctx.root)
-    h = hashlib.sha1()
-    for ln in r.stdout.splitlines():
-        if ln.startswith("index "):
+def _change_prints(ctx, sha: str, context: int, pathspec=()) -> dict:
+    """path → fingerprint of what commit `sha` does to it (line numbers and blob ids
+    left out), with `context` lines around each hunk."""
+    r = git(["diff-tree", "--root", "--no-commit-id", "-r", "-p", f"-U{context}", "--no-color", "--no-ext-diff",
+             "--no-renames", sha, "--", ".", *pathspec], cwd=ctx.root, raw=True)
+    out, h, in_hunk = {}, None, False
+    for ln in r.stdout.split(b"\n"):
+        if ln.startswith(b"diff --git "):
+            # --no-renames: `a/<path> b/<path>`, the same path twice
+            half = ln[len(b"diff --git "):]
+            half = half[:(len(half) - 1) // 2].strip(b'"')
+            h, in_hunk = hashlib.sha1(), False
+            out[half[2:].decode("utf-8", "replace")] = h
             continue
-        if ln.startswith("@@"):
-            ln = "@@"
-        h.update(ln.encode("utf-8", "replace") + b"\n")
-    return h.hexdigest()
+        if h is None or (not in_hunk and ln.startswith(b"index ")):
+            continue
+        if ln.startswith(b"@@"):
+            ln, in_hunk = b"@@", True
+        h.update(ln + b"\n")
+    return {k: v.hexdigest() for k, v in out.items()}
+
+
+def _rewrite_marks(lane) -> dict:
+    """old hash → what the rebase did to that commit, for the spec table (issue #52)."""
+    out: dict = {}
+
+    def files(c):
+        fs = c.get("files") or []
+        return ("：" + "、".join(fs[:4]) + (f" 等 {len(fs)} 个文件" if len(fs) > 4 else "")).replace("|", "/") if fs else ""
+    for field, word in (("rewritten_changed", "变了"), ("rewritten_ledger", "账本自动合并"), ("rewritten_context", "上下文变了")):
+        for c in lane.get(field) or []:
+            out.setdefault(c["old"], []).append(word + files(c))
+    for old in lane.get("rewritten_conflict") or []:
+        out.setdefault(old, []).append("解过冲突")
+    return {k: "；".join(v) for k, v in out.items()}
+
+
+def _conflict_commits(lane, old: list) -> list:
+    """Old hashes of the lane commits a rebase stopped on. A second rebase stops on
+    rewritten copies, so they are matched by author, date and subject."""
+    keys = [tuple(c["commit_key"]) for c in lane.get("conflicts") or [] if c.get("commit_key")]
+    return [sha for sha, k, _ in old if tuple(k) in keys]
 
 
 def _rebase_changes(ctx, lane, wt: Path):
@@ -5508,13 +5798,33 @@ def _rebase_changes(ctx, lane, wt: Path):
     old = _commit_keys(ctx, f"{lane['base']}..{lane['orig_head']}")
     new = {k: sha for sha, k, _ in _commit_keys(ctx, f"{lane['onto']}..{lane['branch']}")}
     excl = _ledger_excludes(ctx)
-    changed = [{"old": sha, "new": new[k], "subject": subj} for sha, k, subj in old
-               if k in new and new[k] != sha and _change_print(ctx, sha, excl) != _change_print(ctx, new[k], excl)]
-    lane["rewritten_changed"] = changed
+    changed, ledger, context = [], [], []
+    for sha, k, subj in old:
+        if k not in new or new[k] == sha:
+            continue
+        rec = {"old": sha, "new": new[k], "subject": subj}
+        a, b = _change_prints(ctx, sha, 0), _change_prints(ctx, new[k], 0)
+        own = set(_change_prints(ctx, sha, 0, excl)) | set(_change_prints(ctx, new[k], 0, excl))
+        diff = sorted(f for f in set(a) | set(b) if a.get(f) != b.get(f))
+        code = [f for f in diff if f in own]
+        if code:
+            changed.append(dict(rec, files=code[:20]))
+        if len(code) < len(diff):
+            ledger.append(dict(rec, files=[f for f in diff if f not in own][:20]))
+        # the changed lines are the same, the lines around them are not: somebody
+        # else's edit now stands next to this commit's (issue #52)
+        a, b = _change_prints(ctx, sha, 3, excl), _change_prints(ctx, new[k], 3, excl)
+        near = sorted(f for f in set(a) & set(b) if a[f] != b[f] and f not in code)
+        if near:
+            context.append(dict(rec, files=near[:20]))
+    lane["rewritten_changed"], lane["rewritten_ledger"], lane["rewritten_context"] = changed, ledger, context
+    lane["rewritten_conflict"] = _conflict_commits(lane, old)
     ctx.save_lane(lane)
     print(f"REBASE_CHANGED={len(changed)}")
     for c in changed:
         print(f"REBASE_CHANGED_COMMIT={c['old'][:12]} → {c['new'][:12]} {c['subject'][:80]}")
+    for c in context:
+        print(f"REBASE_CONTEXT_COMMIT={c['old'][:12]} → {c['new'][:12]} {'、'.join(c['files'][:6])}")
     cmd = str(ctx.config.get("rebase_commit_check_command") or "").strip()
     if not cmd or not changed:
         return
@@ -5618,6 +5928,17 @@ def _build_verify(ctx, lane, wt: Path):
     return bv["rc"], (bv["out"] + bv["err"]).strip()
 
 
+def _verify_log(ctx, lane, kind: str, output: str) -> str:
+    """The whole output of a failed merge verification; the lane keeps the path."""
+    path = ctx.logs / f"{lane['key']}.{kind}-{datetime.datetime.now().strftime('%Y%m%dT%H%M%S')}.log"
+    try:
+        write_atomic(path, output)
+    except OSError:
+        return ""
+    lane["verify_log"] = str(path)
+    return str(path)
+
+
 def _run_verify(ctx, lane, wt: Path) -> dict:
     """Run parallel.yaml `verify_command` in the lane worktree, whose tree now
     equals the sprint branch after the ff. With verify_when=rebased, a lane that
@@ -5657,10 +5978,11 @@ def _run_verify(ctx, lane, wt: Path) -> dict:
             lane.setdefault("notes", []).append(f"self-heal: verify_command timed out, re-run #{n + 1}")
             continue
         if pr["timed_out"]:
-            return {"status": "failed", "output": out,
+            return {"status": "failed", "output": out, "log": _verify_log(ctx, lane, "verify", pr["out"] + pr["err"]),
                     "detail": f"verify_command 超时（{timeout}s，跑了 {n + 1} 次，它的整个进程组已结束）"}
         if pr["rc"] != 0:
-            return {"status": "failed", "detail": f"verify_command exit={pr['rc']}", "output": out}
+            return {"status": "failed", "detail": f"verify_command exit={pr['rc']}", "output": out,
+                    "log": _verify_log(ctx, lane, "verify", pr["out"] + pr["err"])}
         return {"status": "passed"}
     return {"status": "failed", "detail": "verify_command 没有运行", "output": ""}
 
@@ -5679,9 +6001,10 @@ def _print_merged(ctx, lane, bv_out, recovered=False, verify=""):
     print(f"START={start}")
     m = re.search(r"(?m)^BASELINE_REVISION=(\S+)", bv_out or "")
     if m:
-        moved = _rewritten(lane, m.group(1))
+        moved = _rebased_baseline(ctx, lane, m.group(1))
         if moved:
-            # B4's codex-skipped marker records the review base: the old hash is off-branch
+            # B4's codex-skipped marker records the review base: the old one is off-branch,
+            # or (issue #48) the commit the lane was cut from, with other lanes on top of it
             print(f"BASELINE_REVISION_REBASED={moved}")
     print(f"CODEX_SKIP_REASON={res.get('codex_skip_reason', '')}")
     print(f"FOLLOWUP_NOTE={res.get('followup_note', '')}")
@@ -5765,7 +6088,19 @@ def cmd_integrate(ctx, a):
                       f"WORKTREE={lane.get('worktree')}")
             raise
         except Exception as e:  # noqa: BLE001 — anything unexpected parks the lane, never loops
-            _hold(ctx, lane, "error", f"integrate 内部错误：{e!r}"[:500], f"WORKTREE={lane.get('worktree')}")
+            log = _error_log(ctx, key, e)
+            extra = [f"WORKTREE={lane.get('worktree')}"] + ([f"ERROR_LOG={log}"] if log else [])
+            if _ff_done(ctx, lane):
+                # issue #52: the merge went through, only its bookkeeping failed. Record it
+                # now (the already-merged branch of _integrate) instead of holding the lane.
+                print(f"NOTE=已经 ff 进 sprint 分支，之后的记录步骤出错（{e!r}）"[:400] + "，现在补记")
+                if log:
+                    print(f"ERROR_LOG={log}")
+                try:
+                    return _integrate(ctx, lane)
+                except Exception as e2:  # noqa: BLE001
+                    _hold(ctx, lane, "error", f"已经 ff 进 sprint 分支，补记也没成功：{e2!r}"[:500], *extra)
+            _hold(ctx, lane, "error", f"integrate 内部错误：{e!r}"[:500], *extra)
 
     return _run_op(ctx, lane, "integrate", body)
 
@@ -5836,7 +6171,10 @@ def _integrate(ctx, lane):
         lane.pop("retries", None)
         lane.pop("hold_kind", None)
         lane.pop("hold_reason", None)
+        lane.pop("repair", None)
         ctx.save_lane(lane)
+        if lane.get("pre_ff"):
+            _after_ff(ctx, lane, lane["pre_ff"])
         if rc != 0:
             print("WARN=补记时 build-verify 未通过；代码已在 sprint 分支上，请人工核对 BUILD_VERIFY 段")
         _print_merged(ctx, lane, bv_out, recovered=True)
@@ -5944,6 +6282,7 @@ def _integrate(ctx, lane):
         lane["phase"] = "held"
         lane["hold_reason"] = "合流 rebase 后 build-verify 不通过"
         lane["hold_kind"] = "build-verify"
+        _verify_log(ctx, lane, "build-verify", bv_out)
         ctx.save_lane(lane)
         print("STATUS=halt")
         print("REASON=rebase 后在 lane worktree 内重跑 build-verify 不通过；sprint 分支未改动")
@@ -5954,6 +6293,7 @@ def _integrate(ctx, lane):
         print(">>")
         return 1
     _import_spec_decisions_lane(ctx, lane)
+    _check_mutual_defers(ctx, lane, wt)
     verify = _run_verify(ctx, lane, wt)
     if verify["status"] == "env-failed":
         _hold(ctx, lane, "verify-env", verify["detail"] + "；sprint 分支未改动", f"WORKTREE={wt}",
@@ -5971,7 +6311,11 @@ def _integrate(ctx, lane):
         print("HOLD_KIND=verify")
         print("VERIFY=failed")
         print(f"WORKTREE={wt}")
-        print(f"HINT=在 lane worktree 里修好并 commit，然后重跑 superh.py integrate {key}")
+        if verify.get("log"):
+            print(f"VERIFY_LOG={verify['log']}")
+        print(f"REPAIR_LEFT={max(0, MAX_REPAIRS - int(lane.get('repairs') or 0))}")
+        print(f"HINT=交给 worker 修：superh.py resume {key} --note \"<要点>\"，再 launch；"
+              f"或者在 lane worktree 里修好并 commit，然后重跑 superh.py integrate {key}")
         print("VERIFY_OUTPUT<<")
         print(verify["output"])
         print(">>")
@@ -5990,7 +6334,9 @@ def _integrate(ctx, lane):
         # table behind that a later rebase would make stale
         _record_rewrites(ctx, lane, wt)
     pre_ff = git(["rev-parse", "HEAD"], cwd=ctx.root).stdout.strip()
-    mr = git(["merge", "--ff-only", branch], cwd=ctx.root)
+    lane["pre_ff"] = pre_ff   # the recovery branch needs it for the submodule steps
+    ctx.save_lane(lane)
+    mr = git(["merge", "-q", "--ff-only", branch], cwd=ctx.root)
     if mr.returncode != 0:
         # integrating stays routable: the next tick sends it back here and the
         # rebase step re-bases onto whatever moved the sprint branch.
@@ -5999,10 +6345,39 @@ def _integrate(ctx, lane):
     lane.pop("retries", None)
     lane["merged_head"] = git(["rev-parse", "HEAD"], cwd=ctx.root).stdout.strip()
     lane["merged_at"] = now_iso()
+    lane.pop("repair", None)
     ctx.save_lane(lane)
-    _after_ff_submodules(ctx, lane, pre_ff, lane["merged_head"])
+    _after_ff(ctx, lane, pre_ff)
     _print_merged(ctx, lane, bv_out, verify=verify["status"])
     return 0
+
+
+def _error_log(ctx, key: str, e: BaseException) -> Path | None:
+    """The traceback of an unexpected integrate error (issue #52: only a cut-off
+    repr reached the dispatcher)."""
+    path = ctx.logs / f"{key}.integrate-error-{datetime.datetime.now().strftime('%Y%m%dT%H%M%S')}.log"
+    try:
+        write_atomic(path, "".join(traceback.format_exception(type(e), e, e.__traceback__)))
+        return path
+    except OSError:
+        return None
+
+
+def _after_ff(ctx, lane, pre_ff: str):
+    """Steps after the ff. The merge itself is done and recorded: whatever goes
+    wrong here is a warning, never a held lane (issue #52)."""
+    try:
+        _after_ff_submodules(ctx, lane, pre_ff, lane["merged_head"])
+    except Exception as e:  # noqa: BLE001
+        log = _error_log(ctx, lane["key"], e)
+        print(f"WARN=已经合入 sprint 分支，合入之后的子模块步骤出错：{e!r}"[:400] + (f"，调用栈在 {log}" if log else "")
+              + "；postmerge 会检查子模块检出")
+
+
+def _ff_done(ctx, lane) -> bool:
+    """The lane's own commits are already on the sprint branch."""
+    head = git(["rev-parse", "--verify", "--quiet", f"refs/heads/{lane['branch']}"], cwd=ctx.root).stdout.strip()
+    return bool(head) and head not in (lane.get("base"), lane.get("onto")) and _is_ancestor(ctx, head, lane["sprint_branch"])
 
 
 # -------------------------------------------------------------- decisions inbox
@@ -6521,6 +6896,37 @@ def cmd_reopen(ctx, a):
     return 0
 
 
+def _resume_repair(ctx, lane, a):
+    """issue #61: a lane whose merge verification failed goes back to a worker. The spec
+    stays done; the next worker prompt carries the failure, the log and the note, and
+    integrate runs verify_command again whatever verify_when says."""
+    key, kind = lane["key"], lane["hold_kind"]
+    n = int(lane.get("repairs") or 0)
+    if n >= MAX_REPAIRS:
+        die(f"lane {key} 合流验证失败后已经让 worker 修过 {n} 次（上限 {MAX_REPAIRS}），需要人处理",
+            f"WORKTREE={lane.get('worktree')}", f"VERIFY_LOG={lane.get('verify_log') or ''}")
+    wt = Path(lane["worktree"])
+    if not wt.is_dir():
+        die(f"worktree {wt} 不存在")
+    dirty = _wt_dirty(wt)
+    if dirty:
+        die("lane worktree 里有没提交的改动，可能有人正在里面修，先提交或清理", f"WORKTREE={wt}", *[f"DIRTY={d}" for d in dirty[:20]])
+    notes = [x.strip() for x in (a.note or []) if x and x.strip()]
+    lane["repairs"] = n + 1
+    lane["repair"] = {"kind": kind, "reason": lane.get("hold_reason") or "", "log": lane.get("verify_log") or "",
+                      "notes": notes, "head": git(["rev-parse", "HEAD"], cwd=wt).stdout.strip(), "at": now_iso()}
+    lane["phase"] = "prepared"
+    lane.pop("hold_reason", None)
+    lane.pop("hold_kind", None)
+    lane.setdefault("notes", []).append(f"resume after held ({kind}): worker repairs the merge verification (#{n + 1})")
+    ctx.save_lane(lane)
+    print("STATUS=ok")
+    print(f"REPAIR={kind} {n + 1}/{MAX_REPAIRS}")
+    print(f"VERIFY_LOG={lane.get('verify_log') or ''}")
+    print("NEXT=launch（worker 修完回报 ready 之后照常 integrate）")
+    return 0
+
+
 def cmd_resume(ctx, a):
     """Dispatcher / user: a lane stopped for a person, the person decided. Write the
     decision into the spec, commit, move followup-start, requeue (issue #17 ③)."""
@@ -6529,6 +6935,8 @@ def cmd_resume(ctx, a):
     if not lane:
         die(f"lane {key} 不存在")
     stage, _ = lane_stage(ctx, lane)
+    if lane.get("phase") == "held" and lane.get("hold_kind") in REPAIR_KINDS:
+        return _resume_repair(ctx, lane, a)
     if stage not in ("blocked", "failed", "quota", "crashed") or lane.get("phase") in ("merged", "conflict", "integrating", "held"):
         die(f"lane {key} 阶段 {stage}（phase={lane.get('phase')}）：resume 只用于 worker 停下的 lane"
             + ("；held 的按看板「接手」一行处理" if lane.get("phase") == "held" else ""))
@@ -6873,6 +7281,24 @@ def codex_skipped(ctx, rows=None) -> dict:
     return {"items": items, "consecutive": consecutive}
 
 
+def codex_story_gate(ctx, skipped: dict, keys: list) -> dict | None:
+    """issue #63: a release story must not be built on stories whose codex review was
+    skipped and never caught up. `codex_gate_stories` (globs) names those stories; with
+    codex_skip_gate: block they are not launched while their epic still has markers."""
+    try:
+        hc, _ = ctx.harness()
+        globs = hc.get_codex_gate_stories()
+        mode = str(hc._cli_get("codex_skip_gate", "warn")[0] or "warn").strip().strip("'\"").lower()
+    except (AttributeError, ImportError):
+        return None
+    epics = {i["epic"] for i in skipped["items"]}
+    hit = [k for k in keys if epic_of(k) in epics and any(fnmatch.fnmatchcase(k, g) for g in globs)]
+    if not hit:
+        return None
+    return {"mode": "block" if mode == "block" else "warn", "stories": hit, "epics": sorted({epic_of(k) for k in hit}),
+            "missing": [i["key"] for i in skipped["items"] if i["epic"] in {epic_of(k) for k in hit}]}
+
+
 def cmd_postmerge(ctx, a):
     """Read-only: which close-out step (run.md §4) a merged lane still needs.
     Every answer is derived from facts on disk, so an interrupted close-out
@@ -6943,6 +7369,8 @@ def cmd_postmerge(ctx, a):
     print(f"DONE_TAG={done_sha or 'none'}")
     print(f"HARNESS_STATE={code}")
     print(f"FOLLOWUP_NOTE={res.get('followup_note', '')}")
+    if res.get("unchecked_note"):
+        print(f"BUILD_SYNC_ARGS=--accept-unchecked {shlex.quote(res['unchecked_note'])}")
     if early:
         print(f"WARN=done tag 打早了：harness/{key}/done 指向 {done_sha[:12]}，那个提交里 sprint-status 的 {key} "
               f"还是 {_story_status_at(ctx, done_sha, key)}，sync 没有落在 tag 里。重跑 build-sync --commit --tag，"
@@ -7368,9 +7796,139 @@ def _retry_check_worktree(ctx, lane, reset: bool):
     print(f"RESET={start}")
 
 
+def _close_codex_broker(ctx, wt: Path):
+    """issue #54: a codex app-server broker registered for this worktree is stopped by
+    nobody once the directory is gone."""
+    script = ctx.harness_scripts / "run_codex_review.sh"
+    if not script.is_file():
+        return
+    try:
+        r = subprocess.run(["bash", str(script), "--close-broker", "--cwd", str(wt)], cwd=ctx.root, capture_output=True,
+                           text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return
+    for ln in r.stdout.splitlines():
+        if (ln.startswith("BROKER_CLOSED=") and not ln.endswith("=none")) or ln.startswith("WARN="):
+            print(ln)
+
+
+# issue #57: a sub-agent whose completion notice was lost left a background command
+# running; after the story was closed out it brought a throw-away compose project up
+# again. Commands started through `superh.py bg` are recorded, so the close-out can
+# name and stop them; containers are matched by the project's own naming rule.
+
+def _bg_path(ctx, key: str) -> Path:
+    return ctx.state / "bg" / f"{key}.json"
+
+
+def bg_live(ctx, key: str) -> list:
+    d = read_json(_bg_path(ctx, key))
+    return [r for r in (d or {}).get("items") or [] if _group_alive(r)]
+
+
+def _group_alive(r) -> bool:
+    """The command's process group still has a member (its leader may have exited)."""
+    pid = int(r.get("pid") or 0)
+    if not pid:
+        return False
+    if proc_matches(pid, r.get("pid_start")):
+        return True
+    if pid_alive(pid):       # the pid now belongs to somebody else
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def cmd_bg(ctx, a):
+    """bg <KEY> -- <command>: start it in its own session, output to a file, recorded."""
+    argv = list(a.command or [])
+    argv = argv[1:] if argv[:1] == ["--"] else argv
+    if not argv:
+        die("bg 需要命令：superh.py bg <story key> -- <命令>")
+    shell = len(argv) == 1 and any(c.isspace() for c in argv[0])
+    d = _bg_path(ctx, a.key).parent
+    d.mkdir(parents=True, exist_ok=True)
+    log = d / f"{a.key}.{datetime.datetime.now().strftime('%Y%m%dT%H%M%S%f')}.log"
+    with open(log, "wb") as f:
+        p = subprocess.Popen(argv[0] if shell else argv, shell=shell, stdin=subprocess.DEVNULL, stdout=f,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    rec = {"pid": p.pid, "pid_start": proc_start_time(p.pid), "cmd": " ".join(argv)[:500], "cwd": os.getcwd(),
+           "log": str(log), "started_at": now_iso()}
+    with _guard(ctx, ".bg.guard"):
+        cur = read_json(_bg_path(ctx, a.key)) or {}
+        cur["items"] = (cur.get("items") or [])[-50:] + [rec]
+        write_json(_bg_path(ctx, a.key), cur)
+    print("STATUS=ok")
+    print(f"PID={p.pid}")
+    print(f"LOG={log}")
+    print(f"NEXT=用完执行 {SH_CMD} leftovers {a.key} --stop")
+    return 0
+
+
+def _named_containers(ctx, key: str) -> list:
+    """[(container, compose project)] whose name or project matches story_env_names."""
+    pats = ctx.config.get("story_env_names") or []
+    docker = shutil.which("docker")
+    m = re.match(r"(\d+)-(\d+[a-z]?)", key)
+    if not pats or not docker or not m:
+        return []
+    e, s = m.group(1), m.group(2)
+    globs = [str(x).replace("{key}", key).replace("{epic}", e).replace("{seq}", s) for x in pats]
+    try:
+        r = subprocess.run([docker, "ps", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project"}}'],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for ln in r.stdout.splitlines() if r.returncode == 0 else []:
+        name, _, proj = ln.partition("\t")
+        if any(fnmatch.fnmatchcase(x, g) for x in (name, proj) if x for g in globs):
+            out.append((name, proj))
+    return out
+
+
+def _leftovers(ctx, key: str, stop: bool) -> int:
+    n = 0
+    for r in bg_live(ctx, key):
+        if stop:
+            kill_group(int(r["pid"]), r.get("pid_start") if proc_matches(int(r["pid"]), r.get("pid_start")) else None)
+            state = "没有停掉" if _group_alive(r) else "已结束"
+        else:
+            state = "还在跑"
+        n += state != "已结束"
+        print(f"LEFTOVER_PROCESS={r['pid']} {state}：{r['cmd'][:200]}（{r.get('started_at', '')} 起，日志 {r.get('log')}）")
+    seen = set()
+    for name, proj in _named_containers(ctx, key):
+        n += 1
+        print(f"LEFTOVER_CONTAINER={name}" + (f"（compose 项目 {proj}）" if proj else ""))
+        seen.add(proj or name)
+    if seen:
+        print(f"WARN=还有以这条 story 命名的容器在跑：{'、'.join(sorted(seen))}。确认没人用之后停掉："
+              + "；".join(f"docker compose -p {x} down" if x in {p for _n, p in _named_containers(ctx, key)} else f"docker stop {x}"
+                         for x in sorted(seen)))
+    return n
+
+
+def cmd_leftovers(ctx, a):
+    """What a story still has running at close-out. --stop ends the commands recorded by
+    `bg`; containers are only listed."""
+    n = _leftovers(ctx, a.key, a.stop)
+    lane = ctx.lane(a.key) or {}
+    if lane.get("worktree"):
+        _print_orphans(Path(lane["worktree"]))
+    print("STATUS=ok")
+    print(f"LEFTOVERS={n}")
+    return 0
+
+
 def _remove_worktree(ctx, lane, force_branch: bool):
     wt = Path(lane["worktree"])
     if wt.exists():
+        _leftovers(ctx, lane["key"], stop=True)   # nothing of this lane may outlive its directory
+        _close_codex_broker(ctx, wt)
         r = git(["worktree", "remove", "--force", str(wt)], cwd=ctx.root)
         if r.returncode != 0:
             print(f"WARN=worktree remove 失败：{r.stderr.strip()}")
@@ -7510,6 +8068,79 @@ def epic_verify_path(ctx, epic) -> Path:
     return ctx.state / EPIC_VERIFY_DIR / f"epic-{epic}.md"
 
 
+def _conflict_text(lane) -> str:
+    """`src/a.go，和 18-2-b 冲突，交给合流冲突子 agent` per conflict of the lane (issue #52)."""
+    out = []
+    for c in lane.get("conflicts") or []:
+        who = "由人处理" if c.get("merge_fix") == "person" else "交给合流冲突子 agent"
+        out.append("、".join(c.get("files") or []) + (f"，和 {'、'.join(c['with'])} 冲突" if c.get("with") else "") + f"，{who}")
+    return "；".join(out)
+
+
+# issue #49: two lanes run side by side cannot read each other's spec, so each may
+# hand the same piece of work to the other. Compared when one of them is merged:
+# this lane's `deferred:` names the other story, and the other spec (its `deferred:`
+# or its text, "归 Story 17.4") names this one.
+
+def _mutual_defers(ctx, lane, wt: Path) -> list:
+    hs = _harness_spec_mod()
+    if not hasattr(hs, "deferred_handoffs"):
+        return []
+    key = lane["key"]
+    own = hs.short_id(key)
+    rel = _lane_spec(ctx, key, wt)
+    if not own or not rel or not (wt / rel).is_file():
+        return []
+    out = []
+    for item in hs.deferred_items(key, str(wt / rel)):
+        for sid in hs.deferred_handoffs(item, own):
+            other = next((l for k, l in ctx.all_lanes().items() if k != key and hs.short_id(k) == sid
+                          and l.get("phase") != "abandoned"), None)
+            if not other:
+                continue
+            for root in (Path(other.get("worktree") or "/nonexistent"), ctx.root):
+                orel = _lane_spec(ctx, other["key"], root) if root.is_dir() else None
+                if not orel or not (root / orel).is_file():
+                    continue
+                back = [str(i.get("summary") or "") for i in hs.deferred_items(other["key"], str(root / orel))
+                        if own in hs.deferred_handoffs(i, sid)]
+                body = (root / orel).read_text(encoding="utf-8", errors="replace")
+                back += [ln.strip() for ln in re.sub(r"(?s)\A---\n.*?\n---\n", "", body).splitlines()
+                         if own in hs.deferred_handoffs({"summary": ln}, sid)]
+                if back:
+                    out.append({"with": other["key"], "mine": str(item.get("summary") or "")[:160], "theirs": back[0][:160]})
+                break
+    return out
+
+
+def _check_mutual_defers(ctx, lane, wt: Path):
+    try:
+        found = _mutual_defers(ctx, lane, wt)
+    except (ImportError, OSError):
+        return
+    lane["mutual_defer"] = found
+    ctx.save_lane(lane)
+    for m in found:
+        print(f"MUTUAL_DEFER={m['with']}：本路「{m['mine']}」，对方「{m['theirs']}」")
+        print(f"WARN=这一路和 {m['with']} 把延后项互相交给了对方，可能两边都没做，要指定一方；看板和 epic 合流记录里也列着")
+
+
+def _deferred_notes(ctx, lane) -> list:
+    out = [f"和 {m['with']} 把延后项互相交给对方：本路「{m['mine']}」，对方「{m['theirs']}」"
+           for m in lane.get("mutual_defer") or []]
+    # build-sync marks an item whose target story was closed already (needs-review + this history line)
+    try:
+        text = (ctx.root / ctx.artifacts_rel() / LEDGER_UNION[0]).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    parts = str(lane["key"]).split("-")
+    for fid, block in _fu_blocks(text)[0].items():
+        if len(parts) > 1 and fid.startswith(f"FU-{parts[0]}.{parts[1]}.B") and "[status:needs-review]" in block[0] \
+                and any("by build-sync — 交给的 Story" in ln for ln in block):
+            out.append(f"{fid} 交给的 story 在导入时已经收口：{block[0].split(' — ', 1)[-1][:120]}")
+    return out
+
+
 def _lane_merge_notes(lane) -> list:
     """What a merged lane left for the epic retro."""
     out = []
@@ -7541,18 +8172,29 @@ def _write_epic_verify_file(ctx, epic: str, rec: dict, output: str = "") -> Path
         lines.append(f"- sprint 分支：{rec.get('sprint_branch', '')} @ {rec['sprint_head'][:12]}")
     if rec.get("at"):
         lines.append(f"- 时间：{rec['at']}" + (f"，用时 {rec['seconds']} 秒" if rec.get("seconds") is not None else ""))
-    lines += ["", "## 各路合流记录", ""]
+    lines += ["", "## 各路合流记录", "",
+              "「rebase 时内容变了的提交」只算改动行变了的代码提交。「无」不等于 rebase 什么都没动：账本由脚本合并、"
+              "改动行没变但旁边多了别人的改动、解过冲突的，看后面三列；要细看时用 "
+              "`git range-diff <旧>~1..<旧> <新>~1..<新>`，新旧 hash 的对应表在各 spec 末尾。", ""]
     if lanes:
-        lines += ["| story | 合流验证（verify_command） | worker 回报的验证 | rebase 时内容变了的提交 | integrate hook |",
-                  "|---|---|---|---|---|"]
+        lines += ["| story | 合流验证（verify_command） | worker 回报的验证 | rebase 时内容变了的提交 | integrate hook | "
+                  "只有上下文变了的提交 | rebase 时脚本处理过的文件 | 合流冲突 |",
+                  "|---|---|---|---|---|---|---|---|"]
         for k, l in lanes:
             wv = l.get("worker_verify") or {}
             wtxt = f"没跑完：{wv.get('note') or '没写明'}" if wv.get("status") == "incomplete" else "跑完"
             ch = l.get("rewritten_changed") or []
             chtxt = "、".join(c["new"][:12] for c in ch) if ch else "无"
             cell = lambda t: str(t).replace("|", "/").replace("\n", " ")[:300]  # noqa: E731
+            near = "、".join(f"{c['new'][:12]}（{'、'.join(c.get('files') or [])}）" for c in l.get("rewritten_context") or [])
+            auto = "、".join(dict.fromkeys(n.split(":", 1)[1].strip() for n in l.get("notes") or []
+                                          if str(n).startswith("auto-resolved:")))
             lines.append(f"| {k} | {cell(l.get('verify_result') or '没有记录')} | {cell(wtxt)} | {chtxt} | "
-                         f"{'改了 lane' if l.get('hook_changed') else '-'} |")
+                         f"{'改了 lane' if l.get('hook_changed') else '-'} | {cell(near) or '无'} | {cell(auto) or '无'} | "
+                         f"{cell(_conflict_text(l)) or '无'} |")
+        notes = [(k, n) for k, l in lanes for n in _deferred_notes(ctx, l)]
+        if notes:
+            lines += ["", "## 可能没人做的延后项（issue #49）", ""] + [f"- {k}：{n}" for k, n in notes]
     else:
         lines.append("（没有这个 epic 的 lane 记录）")
     if output:
@@ -7889,12 +8531,17 @@ def main(argv=None) -> int:
     p = sub.add_parser("build-slot", help="拿一个编译令牌（build_slots）再运行命令：build-slot -- <命令>")
     p.add_argument("--key", default="")
     p.add_argument("command", nargs=argparse.REMAINDER)
+    p = sub.add_parser("bg", help="后台起一条命令并登记，收尾时能列出和结束它：bg <KEY> -- <命令>（issue #57）")
+    p.add_argument("key"); p.add_argument("command", nargs=argparse.REMAINDER)
+    p = sub.add_parser("leftovers", help="这条 story 留下的后台命令和容器；--stop 结束 bg 起的命令")
+    p.add_argument("key"); p.add_argument("--stop", action="store_true")
     p = sub.add_parser("keep-patch", help="bad_spec 回环回退代码之前，把工作树改动存成 lanes/<KEY>.keep-<n>.patch")
     p.add_argument("key"); p.add_argument("--base", default="")
     p = sub.add_parser("flaky", help="记录按负载抖动处理的测试用例（用例名、输出摘录、load average）")
     p.add_argument("key", nargs="?", default="")
     p.add_argument("--test", action="append", default=[])
     p.add_argument("--excerpt", default=""); p.add_argument("--excerpt-file", default="")
+    p.add_argument("--no-excerpt", default="", metavar="原因", help="失败输出确实没留下来时，写明原因")
     p.add_argument("--command", default=""); p.add_argument("--load", default="")
     p.add_argument("--list", action="store_true"); p.add_argument("--json", action="store_true")
     p.add_argument("--known", default="", help="把这个用例登记为已知抖动，看板不再提示")
@@ -7915,6 +8562,7 @@ def main(argv=None) -> int:
     p.add_argument("--summary", default="")
     p.add_argument("--codex-skip-reason", default="")
     p.add_argument("--followup-note", default="")
+    p.add_argument("--unchecked-note", default="", help="spec 的 Tasks 有没勾的：哪几条、为什么不做（issue #63）")
     p.add_argument("--halt", default="")
     p.add_argument("--halt-file", default="")
     p.add_argument("--verify", choices=["complete", "incomplete"], default="complete",
@@ -7981,6 +8629,8 @@ def main(argv=None) -> int:
     ctx = Ctx()
     if a.cmd in MUTATING:
         check_lock(ctx, f"不能在这里执行 {a.cmd}")
+    if a.cmd in DETACHED_CMDS and not os.environ.get("SUPERH_DETACHED") and not os.environ.get("SUPERH_NO_DETACH"):
+        return _run_detached(ctx, a, list(sys.argv[1:] if argv is None else argv))
     fn = {
         "env": cmd_env, "doctor": cmd_doctor, "plan": cmd_plan, "tick": cmd_tick, "board": cmd_board, "start-run": cmd_start_run,
         "prepare": cmd_prepare, "launch": cmd_launch, "report": cmd_report, "integrate": cmd_integrate, "postmerge": cmd_postmerge,
@@ -7991,6 +8641,7 @@ def main(argv=None) -> int:
         "disk": cmd_disk, "disk-cleanup": cmd_disk_cleanup, "mem": cmd_mem, "mem-wait": cmd_mem_wait,
         "rate-wait": cmd_rate_wait, "regate": cmd_regate,
         "build-slot": cmd_build_slot, "keep-patch": cmd_keep_patch, "flaky": cmd_flaky,
+        "bg": cmd_bg, "leftovers": cmd_leftovers,
         "submodule-branches": cmd_submodule_branches,
         "submodule-update": cmd_submodule_update, "submodule-advance": cmd_submodule_advance,
     }[a.cmd]

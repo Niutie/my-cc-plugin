@@ -4,6 +4,55 @@
 
 ---
 
+## v0.5.7 — 2026-12-29 — 处理 #48～#63，和 #64 的前两条
+
+**合流和 lane**
+
+- **rebase 过的 lane，基线改对（#48）**。bmad-build-auto 写的 `baseline_revision` 一般是开 lane 时的 sprint 提交，不在 lane 自己的提交里，integrate 配不上新旧 hash，就没有输出 `BASELINE_REVISION_REBASED=`，codex-skipped marker 记成了 rebase 前的起点，补跑时会把别的 lane 算进来。现在这种基线改成 `onto`，spec frontmatter 一起改（`SPEC_BASELINE_MOVED=`）。`harness-state.py <KEY> --codex-base` 给 codex-catchup 取基线，以前写错的 marker 会改用 start tag 并输出 `WARN=`。
+- **ff 之后的记录出错不再挂起（#52）**。快进加了 `-q`；`git()` 按 `errors="replace"` 解码，diffstat 把中文长路径截在字符中间也不会抛异常。ff 之后任何一步出错，脚本当场走 already-merged 分支补记，调用栈写进 `ERROR_LOG=`。补记时也会做子模块主线前移，以前这一步会漏。
+- **合流记录写全（#52）**。spec 末尾的提交对应表和 `epic-verify/epic-<N>.md` 现在分得清四种情况，都带文件名：改动行变了、只有上下文变了（`REBASE_CONTEXT_COMMIT=`）、账本自动合并、解过冲突。epic 合流记录多三列：只有上下文变了的提交、脚本处理过的文件、合流冲突（和哪一路、交给了谁）。
+- **launch 和 integrate 脱离调用方（#61 第 3 节）**。Claude Code 的后台 Bash 调用默认 30 分钟到时限，整个进程组被结束，worker 跟着没了。现在干活的进程在自己的会话里，输出写进 `logs/<KEY>.launch.out` / `.integrate.out`，被结束的只是转述的那个进程；tick 把这一路放进 `orphaned`，`watch` 接着等，它现在也能等 integrate。run.md 要求后台调用都写 `timeout: 7200000`。
+- **合流验证失败可以交回 worker（#61 第 1 节）**。`superh.py resume <KEY> --note` 接受 `HOLD_KIND=verify` 和 `build-verify`：worker 的 prompt 带上失败输出、完整日志路径和要点，只修这一处，修完必跑 `verify_command`。每路最多 2 次；第一次由调度者自己发起，之后留给人。
+- **`flaky` 拒收空摘录（#61 第 4 节）**。确实没有日志时用 `--no-excerpt "<原因>"`。
+- **子模块主线快进到本机仓库（#55）**。`submodules` 每项可以写 `advance: {mode: local-ff, repo, branch}`，integrate 和 `submodule-advance` 都会做：确认仓库在目标分支上、是新提交的祖先，再 fetch 加 `merge --ff-only`。
+- **后台命令有登记（#57）**。`superh.py bg <KEY> -- <命令>` 起后台命令，`leftovers <KEY> [--stop]` 列出和结束；worker 退出和 cleanup 时自动结束，run-inline 在 B4 做一次。`parallel.yaml` 的 `story_env_names` 配了命名规则时，会列出名字对得上、还在跑的容器，只列不停。
+
+**codex review**
+
+- **大 diff 直接在后台跑（#56）**。增删 4000 行以上（`CODEX_DETACH_LINES`）不再先等前台超时，脚本自己转到后台、时限 1500 秒，输出 `CODEX_STATUS: started`。4000 是按 issue 里「5000 到 12000 行，8 条里 4 条前台失败」取的，留了一点余量。
+- **种子和 vendor 导入可以不送审（#56、#63）**。spec frontmatter 的 `codex_exclude_commits` 或 `--exclude-commit`。脚本造一个合成基底，在临时 worktree 里跑，报告写明基底怎么来的、排除了几个文件、有哪些文件没审。catchup 在 rebase 之后跑时，旧 hash 按 spec 的对应表换成新的。
+- **纯文档 story 审文档内容（#60）**。改动只有文档时换一份提示，重点看安全边界、资源上限、失败和并发时的行为、和现有约定的冲突。`codex_focus` 可以覆盖自动判断。
+- **内容过滤拒答单独处理（#61 第 2 节）**。`CODEX_STATUS: filtered`、`CODEX_REASON=content_filter`，重跑一次，再被拒按跳过处理，不再 halt。catchup 里用 `--split` 缩小被拒的范围，`--merge-batches --allow-missing` 在报告里写明哪几批没审。
+- **补位 reviewer（#62）**。输入改成 `run_codex_review.sh --write-diff` 生成的完整 diff，只去掉逐字节相同的复制和纯改名；要求对运行时、数据库、并发类的怀疑实跑复现；这一轮的修复再审一遍；以「日常碰不到」为由 reject 要写出具体触发条件。
+- **用完关掉 broker（#54）**。在 linked worktree 里跑的 review 结束时、lane worktree 删除之前，关掉登记在那个目录名下的 app-server broker。以前留下的用 `--stale-brokers` 查，加 `--close` 才结束。
+- **发版 story 之前补跑（#63）**。`harness-project-config.yaml` 新增 `codex_gate_stories`，命中的 story 在 epic 还有没补跑的 marker 时，按 `codex_skip_gate` 提示或不派发。catchup 的修复提交会再过一次 codex。
+- **内部 review 的定级（#53）**。build 后缀加了一段运行场景清单（并发首写、中途被杀、升级后的旧数据、同机的另一套部署、重定向带令牌、被拒请求的开销），triage 按后果定级，「要新增机制」不能当 reject 的理由。这一条只改了提示词，有没有效果要看之后几个 epic 的数据。
+
+**账本、retro 和收口**
+
+- **互相推给对方的延后项（#49）**。build-sync 导入时，交给的 story 已经收口的记成 `needs-review`，输出 `DEFERRED_TO_CLOSED_STORY=`。两路并行时，后合流的那一路比对双方的 spec（对方写在正文里的「归 Story X.Y」也认），输出 `MUTUAL_DEFER=`。看板和 epic 合流记录列到 retro 为止。
+- **已经修掉的延后项（#58）**。spec `deferred:` 的条目可以写 `resolved_by`、`status: partial`、`covered_by`，按它导入。没标但处理记录提到过的，输出 `DEFERRED_MAYBE_CLOSED=`。
+- **§1 总账（#51）**。build-sync、stage 6、retro-fulfill 提交前自动重算；`lint_deferred_work.sh` 多查一项，过期报 `f-stale-section1`；`harness-commit.py ledger-refresh -` 单独重算。
+- **桶阈值（#59）**。`harness-project-config.yaml` 的 `deferred_bucket_thresholds`，`update` 不会覆盖。
+- **同一天的 retro（#50）**。stage 6 和 ⑥.5 共用一个选择函数：先比文件名里的日期，同一天的取最后入库的，没入库的算最新，有多份时输出 `WARN=`。
+- **没收口的 spec（#63）**。`followup_review_recommended: true` 而没跑过 follow-up、Tasks 有没勾的框时，`report ready` 拒收，`build-sync` 停下。`--accept-followup`、`--accept-unchecked` 带理由放行，理由写进提交说明。
+
+**BMad 7.x（#64 第 1、2 条）**
+
+- `check_bmad_runtime.sh` 输出 `BMAD_MAJOR=`，不是 6.x 就 `STATUS=fail`。先看 `_bmad/method/scripts/tickets.py`，再看 `manifest.yaml`。以前认不出版本时放行，现在也停下。
+- 安装提示都写成 `npx bmad-method@6 install`。harness-zh 已经淘汰，不做这两条改动。
+- 7.x 的排期、build 产物、完成状态、retro 和并行合流（#64 第 3 到 12 条）还没有适配。
+
+**升级时注意**
+
+- 跑一次 `/super-harness:update`。两份配置文件不会被覆盖，新增的 `codex_gate_stories`、`deferred_bucket_thresholds`、`story_env_names`、`advance` 要用时照模板抄过去。以前改过投递到项目里的 `grep_deferred_buckets.sh` 阈值的，先把数字搬进 `deferred_bucket_thresholds`。
+- 升级后第一次 build-sync 的提交里，§1 总账的变化可能比较大，那是在补以前没重算的部分。
+- 正在跑的 lane 的 worker 用的还是旧规则。它们回报 ready 时如果 Tasks 没勾完，会在这时被拒收一次。
+
+测试：新增 `closeout_checks_test.sh`（11 项）；`run_codex_review_test.sh` 加 C18 到 C24；`superh_test.sh` 加 K48、K55、K57、K61、K63 五节。用例里的 codex 和 BMad 目录都是仿的。关 broker 另外用真的 openai-codex 1.0.6 broker 试过一次；真的 codex review 和 BMad 7.x 没有实跑。
+
+---
+
 ## v0.5.6 — 2026-11-25 — retro gate 每次派发前检查（#39）、子模块合流补缺（#40、#41）、子 agent 完成信号（#42）、重型命令串行（#43）、codex 跳过后的补位和补跑（#44）、合流验证和收口（#45）、内部 review 查被调用方（#46）、中文路径（#47）
 
 **retro_gate=block 只在 epic 第一次开 lane 前检查（#39）**

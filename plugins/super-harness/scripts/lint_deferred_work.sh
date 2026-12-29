@@ -14,6 +14,8 @@
 #   (c) FU-RETRO-* 命名空间（应在 sprint-status.yaml.retro_action_items）
 #   (d) 老 inline 后缀 "— Resolved by Story X.Y (date):"（schema §3.1 废弃）
 #   (e) [status:...] 值不在 7 值枚举内（schema §3.1）
+#   (f) §1 总账（AUTO-GENERATED 块）和 grep_deferred_buckets.sh --emit-section1 的
+#       输出不一致（issue #51）。文件里没有这个块、或者还是空模板又没有 FU 时不查
 #
 # 输出：
 #   - stdout：每条违规一行，格式 `<line-num>:<violation-type>:<excerpt>`
@@ -72,6 +74,7 @@ COUNT_B=0   # bad target
 COUNT_C=0   # FU-RETRO-*
 COUNT_D=0   # legacy inline
 COUNT_E=0   # bad status
+COUNT_F=0   # stale §1
 TOTAL=0
 
 # Output buffer (collected, dumped to stdout at end for stable ordering)
@@ -145,6 +148,40 @@ while IFS= read -r line || [ -n "$line" ]; do
     fi
 done < "$DW_PATH"
 
+# (f) §1 overview vs a fresh count. The buckets script exits 1 on a breached
+# threshold, which is not an error here; 2 / other = it could not count.
+BUCKETS="$SCRIPT_DIR/grep_deferred_buckets.sh"
+if [ -f "$BUCKETS" ]; then
+    FRESH="$(bash "$BUCKETS" --emit-section1 "$DW_PATH" 2>/dev/null)"; FRC=$?
+    if [ "$FRC" -le 1 ] && [ -n "$FRESH" ]; then
+        STALE="$(FRESH="$FRESH" python3 -c '
+import os, re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+m = re.search(r"(?ms)^<!-- AUTO-GENERATED(?! *-->)[^\n]*-->[ \t]*\r?\n(.*?)^<!-- /AUTO-GENERATED[^\n]*-->", text)
+if not m:
+    sys.exit(0)
+norm = lambda s: [ln.rstrip() for ln in s.strip().splitlines()]
+have, want = norm(m.group(1)), norm(os.environ["FRESH"])
+if have == want:
+    sys.exit(0)
+if not any("open total" in ln for ln in have) and not re.search(r"(?m)^- \*\*FU-", text):
+    sys.exit(0)
+def num(lines):
+    for ln in lines:
+        k = re.search(r"open total\*{0,2} \| \*{0,2}(\d+)", ln)
+        if k:
+            return k.group(1)
+    return "没有"
+print("%d:f-stale-section1:§1 写的 open total %s，实际 %s" % (text[:m.start()].count("\n") + 1, num(have), num(want)))
+' "$DW_PATH" 2>/dev/null)"
+        if [ -n "$STALE" ]; then
+            VIOLATIONS="${VIOLATIONS}${STALE}"$'\n'
+            COUNT_F=1
+            TOTAL=$((TOTAL + 1))
+        fi
+    fi
+fi
+
 # Print all violations to stdout (grep-friendly)
 printf '%s' "$VIOLATIONS"
 
@@ -159,6 +196,7 @@ printf '%s' "$VIOLATIONS"
     echo "  (c) FU-RETRO-* namespace   : $COUNT_C"
     echo "  (d) legacy inline suffix   : $COUNT_D"
     echo "  (e) bad [status:...] value : $COUNT_E"
+    echo "  (f) stale §1 overview      : $COUNT_F"
     echo "  ────────────────────────────"
     echo "  total violations            : $TOTAL"
     echo ""
@@ -172,6 +210,10 @@ printf '%s' "$VIOLATIONS"
             echo "(b) target 漂移最常见：用 'X-Y-全名' story-key 风格而非 'Story X.Y'。"
             echo "    批量修示例：sed -i 's/\\[target:1-7-[^]]*\\]/[target:Story 1.7]/g' \"$DW_PATH\""
             echo "    跑 grep_pending_deferred_for_story.sh 1-7-... 在修后会找到该 FU。"
+            echo ""
+        fi
+        if [ "$COUNT_F" -gt 0 ]; then
+            echo "(f) §1 总账过期。重算并写回：python3 .claude/harness/scripts/harness-commit.py ledger-refresh -"
             echo ""
         fi
         if [ "$COUNT_A" -gt 0 ]; then

@@ -24,6 +24,16 @@
 #   C16 --wait-job --max-wait shorter than the run → running (exit 3), later the result
 #   C17 --split-plan groups by top-level dir; --paths-file runs; --merge-batches → one
 #       report; a done batch stays DONE=yes on a second --split-plan
+#   C18 "This content was flagged ..." → filtered / content_filter, exit 2; the same words in
+#       codex's review prose don't count (issue #61)
+#   C19 a diff over CODEX_DETACH_LINES detaches itself, --timeout keeps it in the foreground (issue #56)
+#   C20 --exclude-commit / spec codex_exclude_commits: codex runs in a temporary worktree on a
+#       reduced base, base/head in the report stay the real ones, the scope is written down
+#   C21 documents only → document focus, frontmatter focus: document (issue #60)
+#   C22 --write-diff: whole diff, only byte-identical copies / pure renames left out (issue #62)
+#   C23 the broker of a linked worktree is closed after the run, the main worktree's is not;
+#       --stale-brokers finds one whose directory is gone (issue #54)
+#   C24 --merge-batches --allow-missing names the batch codex never reviewed
 #
 # 退出码 = 失败用例数。
 
@@ -362,6 +372,135 @@ if [ "$RC" = 0 ] && [ "$(val BATCH_COUNT)" = 3 ] && [ "$BD" = "$T/repo/.git/supe
     fi
 else
     fail C17 "split rc=$RC out=$OUT_TXT"
+fi
+
+# C18
+printf '[codex] Codex error: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.\n' > "$T/fx/flagged.err"
+rm -f "$T/repo/report.md"
+FAKE_OUT=/dev/null FAKE_ERR="$T/fx/flagged.err" FAKE_EXIT=1 run
+A="$RC $(first) $(val CODEX_REASON)"
+sed 's/The refill path is dead code\./This content was flagged for possible cybersecurity risk in the docs./' "$T/fx/findings.md" > "$T/fx/prose.md"
+FAKE_OUT="$T/fx/prose.md" FAKE_EXIT=0 run
+if [ "$A" = "2 CODEX_STATUS: filtered content_filter" ] && [ "$RC $(first)" = "0 CODEX_STATUS: ok" ]; then
+    pass C18
+else
+    fail C18 "flagged: $A; prose: rc=$RC out=$OUT_TXT"
+fi
+
+# C19
+R19="$(git -C "$T/repo" rev-parse HEAD)"
+seq 1 60 > "$T/repo/web/big.ts"; git -C "$T/repo" add -A web; git -C "$T/repo" commit -q -m "big change"
+rm -f "$T/repo/report.md"
+FAKE_OUT="$T/fx/clean.md" FAKE_EXIT=0 CODEX_DETACH_LINES=50 run --base "$R19"
+JOB="$(val CODEX_JOB)"; A="$RC $(first) $(val CODEX_DIFF_LINES)"; NOTE="$(val CODEX_AUTO_DETACH)"
+OUT_TXT="$(cd "$T/repo" && CODEX_WAIT_POLL=1 bash "$RCR" --wait-job "$JOB" --max-wait 20)"; B="$? $(first)"
+FAKE_OUT="$T/fx/clean.md" FAKE_EXIT=0 CODEX_DETACH_LINES=50 run --base "$R19" --timeout 60; C="$RC $(first)"
+FAKE_OUT="$T/fx/clean.md" FAKE_EXIT=0 CODEX_DETACH_LINES=61 run --base "$R19"; D="$RC $(first)"
+if [ "$A" = "3 CODEX_STATUS: started 60" ] && [ -n "$NOTE" ] && [ "$B" = "0 CODEX_STATUS: ok" ] \
+   && [ "$C" = "0 CODEX_STATUS: ok" ] && [ "$D" = "0 CODEX_STATUS: ok" ]; then
+    pass C19
+else
+    fail C19 "auto: $A; wait: $B; --timeout: $C; below: $D"
+fi
+
+# C20: seed commit (copied verbatim), then the story's own change to a seed file and a new file
+R20="$(git -C "$T/repo" rev-parse HEAD)"
+mkdir -p "$T/repo/seed"; for i in 1 2 3; do seq 1 30 > "$T/repo/seed/f$i.txt"; done
+git -C "$T/repo" add seed; git -C "$T/repo" commit -q -m "seed: copied verbatim"; SEED="$(git -C "$T/repo" rev-parse HEAD)"
+echo own >> "$T/repo/seed/f1.txt"; echo 'package x' > "$T/repo/api/own.go"
+git -C "$T/repo" add seed api; git -C "$T/repo" commit -q -m "story work"; H20="$(git -C "$T/repo" rev-parse HEAD)"
+cat > "$T/fx/scope.sh" <<'EOF'
+while [ $# -gt 0 ]; do case "$1" in --cwd) D="$2"; shift ;; --base) B="$2"; shift ;; esac; shift; done
+{ echo "cwd=$D"; git -C "$D" diff --name-only "$B...HEAD"; git -C "$D" diff "$B...HEAD" -- seed; } > "$SCOPE_LOG"
+cat "$SCOPE_FX"
+EOF
+export SCOPE_LOG="$T/scope.log" SCOPE_FX="$T/fx/clean.md"
+FAKE_SCRIPT="$T/fx/scope.sh" run --base "$R20" --exclude-commit "${SEED:0:10}"
+SW="$(sed -n 's/^cwd=//p' "$T/scope.log")"
+A=bad
+if [ "$RC" = 0 ] && [ "$(sed -n 2,3p "$T/scope.log" | paste -sd' ' -)" = "api/own.go seed/f1.txt" ] \
+   && [ "$(grep -c '^+[^+]' "$T/scope.log")" = 1 ] && grep -qx '+own' "$T/scope.log" && [ ! -e "$SW" ] \
+   && [ "$(git -C "$T/repo" worktree list | wc -l | tr -d ' ')" = 1 ] \
+   && grep -qx "base: $R20" "$T/repo/report.md" && grep -qx "head: $H20" "$T/repo/report.md" \
+   && grep -q '^synthetic_base: [0-9a-f]\{40\}$' "$T/repo/report.md" && grep -qx "excluded_commits: \[${SEED:0:12}\]" "$T/repo/report.md" \
+   && grep -qx 'excluded_files: 3' "$T/repo/report.md" && grep -qx 'reviewed_files: 2' "$T/repo/report.md" \
+   && grep -q '^## 没有送审的部分$' "$T/repo/report.md" && grep -qx -- '- `seed/f2.txt`' "$T/repo/report.md" \
+   && [ "$(val CODEX_EXCLUDED_FILES)" = 3 ]; then A=ok; fi
+A_OUT="$OUT_TXT"
+# the same declared in the spec, by a hash the integrate rebase replaced; an unknown commit only warns
+mkdir -p "$T/repo/_bmad-output/implementation-artifacts"
+printf -- '---\nstatus: done\ncodex_exclude_commits: [aaaaaaaaaaaa, bbbbbbbbbbbb]\n---\n\n| lane 内的旧 hash | sprint 分支上的新 hash | 提交说明 |\n|---|---|---|\n| aaaaaaaaaaaa | %s | seed |\n' "${SEED:0:12}" \
+    > "$T/repo/_bmad-output/implementation-artifacts/spec-9-1-foo.md"
+FAKE_SCRIPT="$T/fx/scope.sh" run --base "$R20"
+if [ "$A" = ok ] && [ "$RC" = 0 ] && [ "$(val CODEX_EXCLUDED_FILES)" = 3 ] && printf '%s\n' "$OUT_TXT" | grep -q '^WARN=不送审的提交 bbbbbbbbbbbb 不在'; then
+    pass C20
+else
+    fail C20 "arg: $A $A_OUT; spec: rc=$RC out=$OUT_TXT log=$(cat "$T/scope.log")"
+fi
+rm -rf "$T/repo/_bmad-output"
+
+# C21
+R21="$(git -C "$T/repo" rev-parse HEAD)"
+mkdir -p "$T/repo/docs" "$T/repo/_bmad-output/implementation-artifacts"
+echo '# design' > "$T/repo/docs/access-design.md"
+printf -- '---\nstatus: done\n---\n' > "$T/repo/_bmad-output/implementation-artifacts/spec-9-1-foo.md"
+git -C "$T/repo" add docs _bmad-output; git -C "$T/repo" commit -q -m "design only"
+FAKE_OUT="$T/fx/clean.md" FAKE_EXIT=0 FAKE_ARGS="$T/args" run --base "$R21"
+A="$RC $(val CODEX_FOCUS)"; grep -q '只交付文档' "$T/args" && grep -q '资源上限' "$T/args" && grep -q 'docs/access-design.md' "$T/args" \
+    && grep -qx 'focus: document' "$T/repo/report.md" && A="$A text"
+echo 'package y' > "$T/repo/api/y.go"; git -C "$T/repo" add api; git -C "$T/repo" commit -q -m "some code"
+FAKE_OUT="$T/fx/clean.md" FAKE_EXIT=0 FAKE_ARGS="$T/args" run --base "$R21"
+if [ "$A" = "0 document text" ] && [ "$RC" = 0 ] && grep -q 'review 对象是代码 diff' "$T/args" && ! grep -q '^focus:' "$T/repo/report.md"; then
+    pass C21
+else
+    fail C21 "docs: $A; code: rc=$RC args=$(tail -1 "$T/args")"
+fi
+
+# C22
+R22="$(git -C "$T/repo" rev-parse HEAD)"
+cp "$T/repo/seed/f2.txt" "$T/repo/seed/copy.txt"; git -C "$T/repo" mv seed/f3.txt seed/moved.txt
+echo changed >> "$T/repo/README.md"; echo '{"a":1}' > "$T/repo/web/conf.json"
+git -C "$T/repo" add -A seed README.md web; git -C "$T/repo" commit -q -m "copies and edits"
+OUT_TXT="$(cd "$T/repo" && bash "$RCR" --write-diff "$T/standin.diff" --key 9-1-foo --base "$R22")"; RC=$?
+if [ "$RC" = 0 ] && [ "$(val DIFF_FILES)" = 2 ] && [ "$(val IDENTICAL_FILES)" = 3 ] && grep -q '^diff --git a/README.md' "$T/standin.diff" \
+   && grep -q '^diff --git a/web/conf.json' "$T/standin.diff" && ! grep -q 'copy.txt\|moved.txt' "$T/standin.diff"; then
+    pass C22
+else
+    fail C22 "rc=$RC out=$OUT_TXT"
+fi
+
+# C23: a stand-in broker: same command line shape, same shutdown request
+cat > "$T/app-server-broker.mjs" <<'EOF'
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[sys.argv.index("--endpoint") + 1][5:]); s.listen(1)
+c, _ = s.accept(); m = c.recv(999); c.sendall(b"{}\n"); open(os.environ["BROKER_LOG"], "ab").write(m)
+EOF
+broker() {  # broker <n> <cwd>
+    BROKER_LOG="$T/broker.log" python3 "$T/app-server-broker.mjs" serve --endpoint "unix:$T/b$1.sock" --cwd "$2" --pid-file "$T/b$1.pid" >/dev/null 2>&1 &
+    eval "BP$1=$!"
+    for _ in $(seq 50); do [ -S "$T/b$1.sock" ] && break; sleep 0.1; done
+}
+gone() { for _ in $(seq 30); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
+git -C "$T/repo" worktree add -q --detach "$T/wt23" HEAD
+broker 1 "$T/wt23"; broker 2 "$T/repo"
+FAKE_OUT="$T/fx/clean.md" FAKE_EXIT=0 run --cwd "$T/wt23"
+A="$RC"; gone "$BP1" && grep -q 'broker/shutdown' "$T/broker.log" && A="$A closed"; kill -0 "$BP2" 2>/dev/null && A="$A main-kept"
+broker 3 "$T/wt23"; git -C "$T/repo" worktree remove --force "$T/wt23"
+B="$(bash "$RCR" --stale-brokers | grep -c "^BROKER_STALE=$BP3 $T/wt23\$")"; kill -0 "$BP3" 2>/dev/null && B="$B listed-only"
+bash "$RCR" --close-broker --cwd "$T/wt23" | grep -qx "BROKER_CLOSED=$BP3" && gone "$BP3" && B="$B closed"
+if [ "$A" = "0 closed main-kept" ] && [ "$B" = "1 listed-only closed" ]; then pass C23; else fail C23 "run: $A; stale: $B"; fi
+kill "$BP1" "$BP2" "$BP3" 2>/dev/null; wait 2>/dev/null
+
+# C24
+OUT_TXT="$(cd "$T/repo" && bash "$RCR" --split-plan 2 --key 9-1-foo --base "$SPLIT_BASE")"; BD="$(val BATCH_DIR)"; N="$(val BATCH_COUNT)"
+FAKE_OUT="$T/fx/findings.md" FAKE_EXIT=0 run --base "$SPLIT_BASE" --paths-file "$BD/batch-1.paths" --out "$BD/batch-1.md"
+OUT_TXT="$(cd "$T/repo" && bash "$RCR" --merge-batches --key 9-1-foo --base "$SPLIT_BASE" --out "$T/m24.md")"; A="$?"
+OUT_TXT="$(cd "$T/repo" && bash "$RCR" --merge-batches --allow-missing --key 9-1-foo --base "$SPLIT_BASE" --out "$T/m24.md")"; RC=$?
+if [ "$A" = 1 ] && [ "$RC" = 0 ] && [ "$N" -gt 2 ] && grep -q '^batches_missing: \[2, 3' "$T/m24.md" && grep -q '^## 第 2 批（.*没有审成）$' "$T/m24.md" \
+   && [ "$(val CODEX_FINDINGS)" = 2 ]; then
+    pass C24
+else
+    fail C24 "plain rc=$A; allow rc=$RC n=$N out=$OUT_TXT"
 fi
 
 echo ""

@@ -143,8 +143,20 @@ fi
 # 1. 定位 retro markdown 文件（最近一份）
 # ---------------------------------------------------------------------------
 if [[ -z "$RETRO_MD" ]]; then
-    # 在 ARTIFACT_DIR 中找最近的 epic-${EPIC}-retro-*.md
-    RETRO_MD=$(ls -1 "${ARTIFACT_DIR}/epic-${EPIC}-retro-"*.md 2>/dev/null | sort -r | head -n 1 || true)
+    # 在 ARTIFACT_DIR 中找最近的 epic-${EPIC}-retro-*.md，和 harness-commit.py 6 用同一个选择函数（issue #50）
+    RETRO_PICK="$(PYTHONDONTWRITEBYTECODE=1 python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import harness_spec
+md, others = harness_spec.latest_retro_md(sys.argv[2], sys.argv[3])
+print(md or "")
+print("、".join(others))
+' "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" "$EPIC" "$ARTIFACT_DIR" || true)"
+    RETRO_MD="$(printf '%s\n' "$RETRO_PICK" | sed -n 1p)"
+    RETRO_SAME_DAY="$(printf '%s\n' "$RETRO_PICK" | sed -n 2p)"
+    if [[ -n "$RETRO_SAME_DAY" ]]; then
+        echo "WARN: epic ${EPIC} 同一天有几份 retro 文档，用最后入库的 ${RETRO_MD}（没用：${RETRO_SAME_DAY}）" >&2
+    fi
     if [[ -z "$RETRO_MD" ]]; then
         echo "ERROR: no epic-${EPIC}-retro-*.md found in $ARTIFACT_DIR" >&2
         exit 1

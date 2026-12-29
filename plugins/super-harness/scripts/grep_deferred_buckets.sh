@@ -7,7 +7,8 @@
 # Buckets (schema v1 §3.2; mutually exclusive):
 #   epic-6 / v0.2+ / v1.0+ / v2.0+ / sandbox / cross-story / test-harness / other
 #
-# Hard thresholds (per Epic 2 retro B6 + Epic 3 retro C5):
+# Hard thresholds — defaults (per Epic 2 retro B6 + Epic 3 retro C5); a project
+# overrides them in harness-project-config.yaml `deferred_bucket_thresholds:` (issue #59):
 #   epic-6        30
 #   v0.2+         40
 #   v1.0+ + v2.0+ 30  (合并口径)
@@ -39,15 +40,17 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/read_harness_config.sh"
 DEFAULT_PATH="$HARNESS_DEFERRED_WORK_PATH"
 
-exec python3 - "$DEFAULT_PATH" "$@" <<'PYEOF'
+HARNESS_SCRIPT_DIR="$SCRIPT_DIR" exec python3 - "$DEFAULT_PATH" "$@" <<'PYEOF'
 """Schema v1 bucket tally for deferred-work.md."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 DEFAULT_PATH = sys.argv[1]
 RAW_ARGS = sys.argv[2:]
 
@@ -66,13 +69,15 @@ OPEN_STATUSES = {'pending', 'in-progress', 'partial', 'needs-review'}
 # CLOSED status values (excluded from open count)
 CLOSED_STATUSES = {'resolved', 'skipped', 'superseded'}
 
-# Buckets with hard thresholds (per Epic 2 retro B6 + Epic 3 retro C5)
-THRESHOLDS = {
-    'epic-6': 30,
-    'v0.2+': 40,
-    'v1.0+': 30,    # combined v1.0+ + v2.0+
-    'sandbox': 25,
-}
+# Buckets with hard thresholds; v1.0+ is the combined v1.0+ + v2.0+ count.
+# harness_config holds the defaults and applies the project's overrides.
+THRESHOLDS = {'epic-6': 30, 'v0.2+': 40, 'v1.0+': 30, 'sandbox': 25}
+try:
+    sys.path.insert(0, os.environ.get('HARNESS_SCRIPT_DIR') or '.')
+    import harness_config
+    THRESHOLDS = harness_config.get_deferred_bucket_thresholds()
+except (ImportError, AttributeError) as e:
+    print(f'WARN: harness_config not usable ({e}); default thresholds', file=sys.stderr)
 
 # Display order (v2.0+ is a real schema bucket; merged with v1.0+ for threshold)
 BUCKET_ORDER = ['epic-6', 'v0.2+', 'v1.0+', 'v2.0+', 'sandbox', 'cross-story', 'test-harness', 'other']
@@ -178,7 +183,7 @@ def main():
             tc = threshold_count(k)
             t = THRESHOLDS[k]
             if tc > t:
-                marker = f'🔴 BREACHED (超 {round((tc-t)*100/t)}%)'
+                marker = f'🔴 BREACHED (超 {round((tc-t)*100/t)}%)' if t else f'🔴 BREACHED (超 {tc} 条)'
                 tc_disp = f'**{tc}**'
             else:
                 marker = '🟢 within'

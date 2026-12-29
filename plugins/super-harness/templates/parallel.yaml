@@ -181,6 +181,12 @@ mem_min_available_gb: auto
 build_slots: 0
 build_slot_wait_min: 60
 
+# story 起的一次性容器或 compose 项目怎么命名（issue #57），glob，可用 {key}、{epic}、{seq}：
+# story_env_names: ['duo-e2e-{epic}{seq}*']
+# 配了之后，worker 退出时、cleanup 时和 superh.py leftovers <KEY> 会列出名字对得上、还在跑的容器，
+# 只列不停。子 agent 用 superh.py bg 起的后台命令不用配，收尾时会直接结束。
+story_env_names: []
+
 # 几路共用的递增编号（issue #35），例如数据库迁移 db/migrations/000005_add_x.up.sql。每一路都从开 lane 时
 # sprint 分支上的最大编号往下编，并行时会撞号。这里声明之后，合流 rebase 之前脚本比较两边：本路新建的编号
 # 和别的路先合入的撞了（或排在它们前面），就按合流顺序把本路的文件顺延到 sprint 分支最大编号之后，位数不变，
@@ -220,9 +226,15 @@ sequence_renumber_command: ''
 # 子模块的 url 是本机路径时，脚本只给自己的 submodule 命令加 -c protocol.file.allow=always，不改 git 配置。
 # 写法：子模块路径 → 主线分支；或者 {branch: 主线, push: 合流后推主线的 remote, branch_prefix: lane 分支前缀}。
 # branch_prefix 留空时用上面的 branch_prefix。push 留空时不推远端。
+# 子模块的上游是本机的一个普通仓库、又检出着目标分支时没法 push（git 默认拒绝），改用 advance（issue #55）：
+#   advance: {mode: local-ff, repo: <那个仓库的路径>, branch: <它检出着的分支，和主线同名可以省略>}
+# 主线快进之后，脚本确认那个仓库就在这个分支上、并且是新提交的祖先，再到它里面 fetch 加 merge --ff-only。
+# 不 force，不 push；它的工作区会跟着更新，有冲突的本地改动时停下。integrate 里失败只告警，
+# submodule-advance 里失败会 halt。
 # submodules:
 #   vendor/upstream: main
 #   upstream/uag: {branch: uag-duo/main, push: origin, branch_prefix: 'uag-duo/story-'}
+#   upstream/apig: {branch: uag-duo/main, advance: {mode: local-ff, repo: ../apig, branch: feat/unified}}
 # submodule_manifests:
 #   vendor/upstream: [compat/upstream-commits.yaml]
 submodule_manifest_command: ''

@@ -38,17 +38,17 @@ fail() { echo "FAIL [$1]: $2" >&2; failed=$((failed + 1)); }
 # 简化检测：grep 命中"追加 .*Resolved by Story" 或 "追加 .*Partial resolution by Story"
 # 视为 instructional wording（即"教 agent 写"），fail。
 stage2="$(python3 "$SUFFIX_PY" 2 2>&1)"
-if echo "$stage2" | grep -qE "追加.*\*\*Resolved by Story|追加.*\*\*Partial resolution by Story"; then
+if grep -qE "追加.*\*\*Resolved by Story|追加.*\*\*Partial resolution by Story" <<<"$stage2"; then
     fail "no-legacy-inline-instructional" "stage 2 prompt 含 instructional wording 教 dev agent 写老 inline 后缀；与 pre-commit hook gate ② schema v1 拒该格式矛盾"
 else
     pass "no-legacy-inline-instructional"
 fi
 
 # --- Test 2: stage 2 含 schema v1 关键字（status flip / 历史 sub-entry / target tag）---
-if echo "$stage2" | grep -qE "\[status:pending\]" && \
-   echo "$stage2" | grep -qE "\[status:resolved\]" && \
-   echo "$stage2" | grep -qE "\[target:Story" && \
-   echo "$stage2" | grep -qE "历史"; then
+if grep -qE "\[status:pending\]" <<<"$stage2" && \
+   grep -qE "\[status:resolved\]" <<<"$stage2" && \
+   grep -qE "\[target:Story" <<<"$stage2" && \
+   grep -qE "历史" <<<"$stage2"; then
     pass "schema-v1-keywords-present"
 else
     fail "schema-v1-keywords-present" "stage 2 prompt 缺 schema v1 关键字（[status:pending] / [status:resolved] / [target:Story / 历史 子段）"

@@ -118,6 +118,7 @@ loop:
 
   if next_key 属于一个新 epic（与上一条不同）: 重跑 P§0.A.0（新 epic 起跑前清 retro dev 阻塞）
   elif retro_gate 是 block: 重跑 P§0.A.0 的「检测」，有未兑现的 dev 项就走兑现循环（gate 可能在 epic 中途被改成 block，issue #39）
+  next_key 命中 codex_gate_stories 时先做 P§1 开头的「发版类 story 之前先补跑 codex」（issue #63）
   跑 P§1 的 B0…B4（B4 末尾：同一 epic 连续两条 codex 被跳过时先跑 codex-catchup）
   跑 ⑥ / ⑥.5（仅当它是该 epic 最后一条且 retro 未 done；⑥ 开头先过 codex 补跑门）
   if RETRO_VERDICT == "rejected" and EPIC_WONT_DO == "none" and EPIC_PARKED == "none" and LOOP_SCOPE == "all": halt（见 P§1「verdict 门」）

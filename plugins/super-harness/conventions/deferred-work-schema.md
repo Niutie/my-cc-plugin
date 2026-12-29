@@ -91,7 +91,7 @@ needs-review 状态示例（C12 反查产物）：
 | `resolved` | 完全消化 | dev/review/chore 阶段确认完整覆盖时 |
 | `skipped` | 决策性不做（spec author 显式 Skip / 触发条件未到 / 上游工具兜底） | spec / review 阶段决策时 |
 | `superseded` | 被新 FU 取代或合并入更大群（如 §1 总账类） | retro / 决策事件触发 |
-| `needs-review` | trigger story done 但无证据；solo-dev 待确认 | C12-style fresh-agent 反查产出 |
+| `needs-review` | trigger story done 但无证据；solo-dev 待确认 | C12-style fresh-agent 反查产出；0.5.7 起 build-sync 导入延后项时，交给的 story 已经收口的也写成它（issue #49） |
 
 **变迁路径**：
 
@@ -122,7 +122,11 @@ pending ──→ in-progress ──→ partial ──→ resolved
 
 > v1.0+ / v2.0+ threshold 合并为 30 — 历史 §1 表已是合并口径，schema 沿用。
 >
-> **枚举值与 threshold 数字是 schema 常量**（`grep_deferred_buckets.sh` 等
+> **threshold 可以按项目调**（0.5.7 起，issue #59）：在 `harness-project-config.yaml` 写
+> `deferred_bucket_thresholds:`，只列要改的桶，其余用上表的默认值。阈值是台账的硬闸门口径，由 solo-dev 定，
+> agent 不自己改。`update` 不会覆盖它。
+>
+> **枚举值是 schema 常量**（`grep_deferred_buckets.sh` 等
 > 工具链按字面识别这 8 个值）——新项目**沿用枚举名**、把自己的里程碑语义
 > 映射进去，不要发明新 bucket 值（对不上枚举的项归 `other`，工具链会
 > WARN 但不 halt）。
@@ -156,7 +160,7 @@ pending ──→ in-progress ──→ partial ──→ resolved
 - `build-of-X.Y`（Story X.Y 的 bmad-build-auto 实现子 agent 直接登记，v0.2.0+）
 - `build-auto-of-X.Y`（bmad-build-auto review 归入 spec frontmatter `deferred:`、由 `harness-commit.py build-sync` 导入的条目；id 形如 `FU-X.Y.B<n>`，bucket 一律 `other`、target `Epic N`，v0.2.0+）。0.3.3 起：同 epic 后续 story 起跑时，这些条目出现在 C11 注入段的 `[epic-backlog]` 部分（产出它的 story 自己除外）；epic retro 用 `grep_pending_deferred_for_story.sh --epic N` 列出剩下的，逐条改成具体 target 或关闭（见 `bmad-retrospective-suffix.md`「deferred-work 分诊」）
 - `bmad-review-of-X.Y`（bmad-code-review 阶段）
-- `codex-review-of-X.Y`（codex review 阶段）。这条 FU 和本 story spec frontmatter `deferred:` 的第 N 条是同一问题时，「关联」里写 `covers: frontmatter deferred #N`（可写多个：`#2 #3`）。build-sync 导入第 N 条时直接写成 `[status:superseded]`，引用这条 FU（0.5.2 起，issue #28）
+- `codex-review-of-X.Y`（codex review 阶段）。这条 FU 和本 story spec frontmatter `deferred:` 的第 N 条是同一问题时，「关联」里写 `covers: frontmatter deferred #N`（可写多个：`#2 #3`）。build-sync 导入第 N 条时直接写成 `[status:superseded]`，引用这条 FU（0.5.2 起，issue #28）。反过来，spec 的 `deferred:` 条目自己写了 `covered_by: FU-X.Y.Z` 的同样处理；写了 `resolved_by:` 的导入成 `resolved`，再带 `status: partial` 的导入成 `partial`（0.5.7 起，issue #58）
 - `epic-N-retro`
 - `chore-<slug>`（chore 实施阶段，如 `chore-test-harness-bootstrap`）
 - `design-discussion-YYYY-MM-DD`
@@ -210,6 +214,8 @@ pending ──→ in-progress ──→ partial ──→ resolved
 3. 各类 critical evaluation 段（仅 breach 时由脚本插入 stub；详细 rationale 由人类编辑后的"段尾追加"模式）
 
 **脚本边界**：`<!-- AUTO-GENERATED -->` 与 `<!-- /AUTO-GENERATED -->` 之间是脚本管辖区；外面的人类追加（如 §1.1 / §1.2 critical evaluation 详述）由人类编辑，每次脚本 rerun 不动。
+
+**什么时候重算**（0.5.7 起，issue #51）：`harness-commit.py` 的 build-sync、stage 6、retro-fulfill 提交前自动重算；lane 里不重算，否则每一路合流都会在这一段冲突。`lint_deferred_work.sh` 比对这一段和最新计数，不一致报 `f-stale-section1`；单独重算用 `harness-commit.py ledger-refresh -`。
 
 ---
 

@@ -14,7 +14,8 @@
 #   bash .claude/harness/scripts/check_bmad_runtime.sh [--project-root <dir>]
 #
 # stdout（key=value，逐行）：
-#   BMAD_VERSION=<x.y.z|unknown>
+#   BMAD_VERSION=<x.y.z|unknown>        (7.x 不读 manifest.yaml，它可能是升级时留下的旧文件)
+#   BMAD_MAJOR=<6|7|…|unknown>          (issue #64：不是 6 就 STATUS=fail)
 #   UV=ok|missing
 #   BUILD_AUTO_SKILL=<path>|missing
 #   RENDER_SCRIPT=ok|missing
@@ -42,14 +43,38 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAIL=0
 REMEDIATIONS=()
 
-# --- BMad version (informational) -------------------------------------------
+# --- BMad version (issue #64) --------------------------------------------------
+# 7.x keeps uv, bmad-build-auto and render_skill.py, so the checks below all pass on
+# it and the run only stopped at the first build-verify. tickets.py is looked at
+# first: a project upgraded from 6.x may still have the 6.x manifest.yaml.
 BMAD_VERSION="unknown"
+BMAD_MAJOR="unknown"
 MANIFEST="$ROOT/_bmad/_config/manifest.yaml"
-if [ -f "$MANIFEST" ]; then
+if [ -f "$ROOT/_bmad/method/scripts/tickets.py" ]; then
+    BMAD_MAJOR=7
+    BMAD_VERSION="7.x"
+elif [ -f "$MANIFEST" ]; then
     v="$(awk '/^installation:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^[ ]+version:/{print $2; exit}' "$MANIFEST" | tr -d '"'"'")"
     [ -n "$v" ] && BMAD_VERSION="$v"
+    case "$v" in [0-9]*.*) BMAD_MAJOR="${v%%.*}" ;; *) BMAD_MAJOR=6 ;; esac
 fi
 echo "BMAD_VERSION=$BMAD_VERSION"
+echo "BMAD_MAJOR=$BMAD_MAJOR"
+case "$BMAD_MAJOR" in
+    6) ;;
+    unknown)
+        FAIL=1
+        REMEDIATIONS+=("认不出 BMad 的版本：_bmad/_config/manifest.yaml 和 _bmad/method/scripts/tickets.py 都没有。在项目根跑 npx bmad-method@6 install 装 6.x（不带 @6 会装到 7.x）")
+        ;;
+    [0-5])
+        FAIL=1
+        REMEDIATIONS+=("BMad ${BMAD_VERSION} 太旧（需要 6.11 以上的 6.x）：在项目根跑 npx bmad-method@6 install 升级")
+        ;;
+    *)
+        FAIL=1
+        REMEDIATIONS+=("这个项目装的是 BMad ${BMAD_VERSION}。super-harness 目前只支持 BMad 6.11 到 6.x，7.x 的排期、build 产物和 retro 都换了格式，接上去会在第一条 story 验收时停下。进行中的 sprint 先留在 6.x：还没迁移的跑 npx bmad-method@6 install；已经迁移的，从 git 里还原迁移前的 _bmad/、.claude/skills/ 和 _bmad-output/")
+        ;;
+esac
 
 # --- uv ------------------------------------------------------------------------
 if command -v uv >/dev/null 2>&1; then
@@ -70,14 +95,14 @@ if [ -n "$SKILL" ]; then
 else
     echo "BUILD_AUTO_SKILL=missing"
     FAIL=1
-    REMEDIATIONS+=("bmad-build-auto 未安装（需要 BMad ≥ 6.11）：在项目根跑 npx bmad-method install 升级到最新版")
+    REMEDIATIONS+=("bmad-build-auto 未安装（需要 BMad ≥ 6.11）：在项目根跑 npx bmad-method@6 install（不带 @6 会装到 7.x）")
 fi
 if [ -f "$ROOT/_bmad/scripts/render_skill.py" ]; then
     echo "RENDER_SCRIPT=ok"
 else
     echo "RENDER_SCRIPT=missing"
     FAIL=1
-    REMEDIATIONS+=("_bmad/scripts/render_skill.py 缺失：BMad 安装不完整或低于 6.11，重跑 npx bmad-method install")
+    REMEDIATIONS+=("_bmad/scripts/render_skill.py 缺失：BMad 安装不完整或低于 6.11，重跑 npx bmad-method@6 install")
 fi
 
 # --- nested subagent depth ---------------------------------------------------

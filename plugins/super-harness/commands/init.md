@@ -626,9 +626,9 @@ helper JSON 的 `prd_path` / `architecture_path` / `product_brief_path` 是实�
 
   【下一步】
     首次使用 BMad（项目根没 _bmad/ 目录）先装：
-      npx bmad-method install                                  # 交互式：全选 5 模块（core/bmm/bmb/cis/tea）+ 选 Claude Code 集成
-      # 或 npx bmad-method install --modules core,bmm,bmb,cis,tea --tools claude-code --yes
-    （installer 会自动建 _bmad/ 配置 + 写 .claude/skills/bmad-*/，无需额外 init 步骤）
+      npx bmad-method@6 install                                # 交互式：全选 5 模块（core/bmm/bmb/cis/tea）+ 选 Claude Code 集成
+      # 或 npx bmad-method@6 install --modules core,bmm,bmb,cis,tea --tools claude-code --yes
+    （要写 @6：npm 上的 latest 已经是 7.x，本 plugin 只支持 6.x。installer 会自动建 _bmad/ 配置 + 写 .claude/skills/bmad-*/，无需额外 init 步骤）
 
     BMad 6.12 的 skill 启动依赖 uv（没有就先装：curl -LsSf https://astral.sh/uv/install.sh | sh）。
 

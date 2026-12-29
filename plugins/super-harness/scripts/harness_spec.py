@@ -853,12 +853,126 @@ def deferred_covers(key: str, ledger_text: str) -> dict[int, str]:
     return covers
 
 
+# Issue #49: two parallel lanes each deferred the same work to the other. A story an
+# item is handed to is read from `location` when it starts with one, and from any
+# field when a hand-off word stands right before it ("归 Story 17.5", "deferred to
+# Story 17.5"); a plain mention ("Story 17.2 已经引入") is not a hand-off.
+_LOC_STORY_RE = re.compile(r"^\s*[`'\"(（]*(?:(?:Story|故事)\s*)?(\d+)[.-](\d+[a-z]?)(?=$|[\s,，、;；)）(`'\"]|-\D)", re.I)
+_LOC_STORY_WORD_RE = re.compile(r"(?:Story|故事)\s*(\d+)[.-](\d+[a-z]?)", re.I)
+_HANDOFF_RE = re.compile(
+    r"(?:归|交给|交由|交|留给|留到|转给|转到|推给|推到|属于|放到|deferred\s+to|left\s+(?:to|for)|belongs\s+to|"
+    r"owned\s+by|handled\s+(?:by|in)|moved\s+to|goes\s+to)\s*[`'\"「]?\s*(?:(?:Story|故事)\s*)?(\d+)[.-](\d+[a-z]?)(?!\d|\.\d)", re.I)
+
+
+def deferred_handoffs(item, own: str = "") -> list[str]:
+    """Short ids (`17.5`) of the stories this `deferred:` item is handed to."""
+    if not isinstance(item, dict):
+        item = {"summary": item}
+    out = []
+    loc = str(item.get("location") or "")
+    # `src/foo.rs:17-5` never starts with a story; `Story 17.5（…）` does
+    if re.match(r"^\s*[`'\"(（]*(?:Story|故事)\s*\d", loc, re.I):
+        out += [f"{a}.{b}" for a, b in _LOC_STORY_WORD_RE.findall(loc)]
+    else:
+        m = _LOC_STORY_RE.match(loc)
+        if m and re.match(r"^\s*[`'\"(（]*\d+-\d+[a-z]?-", loc):   # a full story key
+            out.append(f"{m.group(1)}.{m.group(2)}")
+    for f in ("location", "summary", "evidence"):
+        out += [f"{a}.{b}" for a, b in _HANDOFF_RE.findall(str(item.get(f) or ""))]
+    seen = []
+    for s in out:
+        if s != own and s not in seen:
+            seen.append(s)
+    return seen
+
+
+def sprint_story_statuses(text: str) -> dict[str, tuple[str, str]]:
+    """sprint-status.yaml text → {short id: (story key, status)}; single-line and
+    block entries of development_status."""
+    out, cur, in_dev = {}, None, False
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            in_dev, cur = line.startswith("development_status:"), None
+            continue
+        if not in_dev:
+            continue
+        m = re.match(r"^\s+['\"]?((\d+)-(\d+[a-z]?)-[^\s:'\"]+)['\"]?:\s*['\"]?([A-Za-z][\w-]*)?", line)
+        if m:
+            cur = (f"{m.group(2)}.{m.group(3)}", m.group(1))
+            if m.group(4):
+                out[cur[0]] = (cur[1], m.group(4))
+                cur = None
+            continue
+        m = re.match(r"^\s+status:\s*['\"]?([A-Za-z][\w-]*)", line)
+        if m and cur:
+            out[cur[0]] = (cur[1], m.group(1))
+            cur = None
+        elif re.match(r"^\s+['\"]?epic-", line):
+            cur = None
+    return out
+
+
+# Issue #58: an item the codex fix round or the follow-up review already closed. The
+# spec says so on the item itself: `resolved_by: codex F-1` (plus `status: partial`
+# when only part of it is done), or `covered_by: FU-11.3.A2` when another FU carries it.
+_FU_ID_RE = re.compile(r"\bFU-[A-Za-z0-9][A-Za-z0-9._-]*")
+_DEFERRED_REF_RE = re.compile(r"deferred[`'\":：\s]*(?:的\s*)?(?:第\s*(\d+)\s*[条项]|#\s*(\d+))", re.I)
+
+
+def _deferred_state(item: dict) -> tuple[str, str]:
+    """(status, by) an item declares for itself: resolved / partial / superseded / ''."""
+    st = str(item.get("status") or "").strip().lower()
+    cov = _FU_ID_RE.search(str(item.get("covered_by") or ""))
+    if cov:
+        return "superseded", cov.group(0).rstrip(".")
+    by = _one_line(item.get("resolved_by"), 80)
+    if st == "partial":
+        return "partial", by
+    if by or st == "resolved":
+        return "resolved", by
+    return "", ""
+
+
+def deferred_items(key: str, spec_path: str) -> list[dict]:
+    items = parse_frontmatter(spec_path).get("deferred") or []
+    if not isinstance(items, list):
+        return []
+    return [i if isinstance(i, dict) else {"summary": i} for i in items]
+
+
+def deferred_closed_elsewhere(key: str, spec_path: str) -> dict[int, str]:
+    """Positions (1-based) of items the spec's later records mention without the item
+    itself saying so: {n: where}. Only a hint for a person, never applied."""
+    items = deferred_items(key, spec_path)
+    out: dict[int, str] = {}
+    for title in ("Codex Review Handling", "Review Triage Log", "Auto Run Result"):
+        sec = section_any_level(spec_path, title)
+        for line in (sec[1].splitlines() if sec else []):
+            for a, b in _DEFERRED_REF_RE.findall(line):
+                n = int(a or b)
+                if 1 <= n <= len(items) and not _deferred_state(items[n - 1])[0]:
+                    out.setdefault(n, title)
+    for n, it in enumerate(items, 1):
+        text = " ".join(str(it.get(f) or "") for f in ("summary", "evidence", "location"))
+        if not _deferred_state(it)[0] and re.search(r"不要(?:再)?新(?:建|立)\s*FU", text):
+            out.setdefault(n, "这一条自己写着不要新建 FU")
+    return out
+
+
 def build_deferred_fu_entries(key: str, spec_path: str, covers: dict[int, str] | None = None,
-                              today: str | None = None) -> list[tuple[str, str]]:
+                              today: str | None = None,
+                              statuses: dict[str, tuple[str, str]] | None = None) -> list[tuple[str, str]]:
     """Return [(fu_id, markdown_bullet)] for every spec `deferred:` item.
 
     `covers` (from deferred_covers) turns the matching positions into
-    `[status:superseded]` bullets that reference the covering FU."""
+    `[status:superseded]` bullets that reference the covering FU. An item that
+    declares its own state (issue #58) is imported with it. `statuses` (from
+    sprint_story_statuses) turns an open item handed to a story that is already
+    closed into `needs-review` (issue #49)."""
+    return [(d["id"], d["md"]) for d in _deferred_entries(key, spec_path, covers, today, statuses)]
+
+
+def _deferred_entries(key, spec_path, covers=None, today=None, statuses=None) -> list[dict]:
     covers = covers or {}
     items = parse_frontmatter(spec_path).get("deferred") or []
     if not isinstance(items, list):
@@ -882,16 +996,33 @@ def build_deferred_fu_entries(key: str, spec_path: str, covers: dict[int, str] |
             refs.append("severity:" + _one_line(item.get("severity"), 30).replace(" ", ""))
         fu_id = f"FU-{sid}.B{n}"
         by = covers.get(n)
-        status = "superseded" if by else "pending"
+        own_status, own_by = _deferred_state(item)
+        dead = []
+        if by:
+            status, why = "superseded", f"{by} 声明 `covers: frontmatter deferred #{n}`，同一问题以那条为准"
+        elif own_status == "superseded":
+            by, status = own_by, "superseded"
+            why = f"spec 这一条写着 `covered_by: {own_by}`，同一问题以那条为准"
+        elif own_status:
+            status = own_status
+            why = f"spec 这一条写着已由 {own_by or '本 story 后面的阶段'} {'处理了一部分' if own_status == 'partial' else '处理'}"
+        else:
+            dead = [(s, *statuses[s]) for s in deferred_handoffs(item, sid)
+                    if statuses and s in statuses and statuses[s][1] in TERMINAL_STORY_STATUSES]
+            status, why = "pending", ""
+            if dead:
+                status = "needs-review"
+                why = (f"交给的 Story {'、'.join(d[0] for d in dead)} 在导入时已经 "
+                       f"{'、'.join(sorted({d[2] for d in dead}))}，可能两边都没做，要确认由谁处理")
         if by:
             refs.insert(0, by)
         lines = [f"- **{fu_id}** `[status:{status}]` `[bucket:other]` `[target:{target}]` `[source:build-auto-of-{sid}]` — {summary}"]
         lines.append(f"  - **关联**：{' / '.join(refs)}")
-        if by:
+        if why:
             lines.append("  - **历史**：")
-            lines.append(f"    - {today or '????-??-??'} `pending → superseded` by build-sync — "
-                         f"{by} 声明 `covers: frontmatter deferred #{n}`，同一问题以那条为准")
-        out.append((fu_id, "\n".join(lines)))
+            lines.append(f"    - {today or '????-??-??'} `pending → {status}` by build-sync — {why}")
+        out.append({"id": fu_id, "n": n, "status": status, "by": by, "md": "\n".join(lines),
+                    "closed_targets": dead, "summary": summary})
     return out
 
 
@@ -907,9 +1038,12 @@ def import_spec_deferred(key: str, spec_path: str, deferred_work_path: str, toda
 
 
 def import_spec_deferred_detail(key: str, spec_path: str, deferred_work_path: str, today: str,
-                                dry_run: bool = False) -> list[tuple[str, str, str | None]]:
+                                dry_run: bool = False, statuses: dict[str, tuple[str, str]] | None = None,
+                                notes: list[str] | None = None) -> list[tuple[str, str, str | None]]:
     """Same as import_spec_deferred, returning [(fu_id, status, covered_by)]
-    where status is `pending` or `superseded` (issue #28)."""
+    where status is `pending`, `superseded` (issue #28), `resolved` / `partial`
+    (issue #58) or `needs-review` (issue #49). Lines for a person to look at are
+    appended to `notes`."""
     if not build_deferred_fu_entries(key, spec_path):
         return []
     if not os.path.isfile(deferred_work_path):
@@ -917,10 +1051,20 @@ def import_spec_deferred_detail(key: str, spec_path: str, deferred_work_path: st
     with open(deferred_work_path, "r", encoding="utf-8") as f:
         ledger = f.read()
     covers = deferred_covers(key, ledger)
-    entries = build_deferred_fu_entries(key, spec_path, covers=covers, today=today)
-    new = [(fid, md) for fid, md in entries if f"**{fid}**" not in ledger]
+    entries = _deferred_entries(key, spec_path, covers, today, statuses)
+    fresh = [d for d in entries if f"**{d['id']}**" not in ledger]
+    new = [(d["id"], d["md"]) for d in fresh]
     if not new:
         return []
+    if notes is not None:
+        for d in fresh:
+            for s, k, st in d["closed_targets"]:
+                notes.append(f"DEFERRED_TO_CLOSED_STORY={d['id']} → {k}（{st}）：{d['summary']}")
+        hints = deferred_closed_elsewhere(key, spec_path)
+        for d in fresh:
+            if d["status"] in ("pending", "needs-review") and d["n"] in hints:
+                notes.append(f"DEFERRED_MAYBE_CLOSED={d['id']}（frontmatter deferred #{d['n']}，出处：{hints[d['n']]}）："
+                             f"{d['summary']}")
     block = [f"## Deferred from: build-auto of {key} ({today})", ""]
     for _fid, md in new:
         block.append(md)
@@ -947,8 +1091,61 @@ def import_spec_deferred_detail(key: str, spec_path: str, deferred_work_path: st
             except OSError:
                 pass
             raise
-    by_id = {f"FU-{short_id(key) or key}.B{n}": by for n, by in covers.items()}
-    return [(fid, "superseded" if by_id.get(fid) else "pending", by_id.get(fid)) for fid, _ in new]
+    return [(d["id"], d["status"], d["by"]) for d in fresh]
+
+
+# ---------------------------------------------------------------------------
+# spec task checkboxes (issue #63) and the latest retro document (issue #50)
+# ---------------------------------------------------------------------------
+
+def unchecked_tasks(path: str) -> tuple[int, int]:
+    """(unchecked, total) checkboxes in the spec's `## Tasks…` section."""
+    sec = section_text(path, "Tasks")
+    fence, open_n, total = False, 0, 0
+    for line in (sec or "").splitlines():
+        if re.match(r"^\s*(```|~~~)", line):
+            fence = not fence
+            continue
+        m = None if fence else re.match(r"^\s*[-*+]\s+\[([ xX])\]", line)
+        if m:
+            total += 1
+            open_n += m.group(1) == " "
+    return open_n, total
+
+
+def latest_retro_md(epic, artifacts_dir: str) -> tuple[str | None, list[str]]:
+    """(newest epic-<N>-retro-*.md, the other documents of the same day).
+
+    The date in the file name decides. A retro run again on the same day gets a
+    suffix (`…-2026-11-27-recheck.md`), and `-` sorts before `.`, so the name alone
+    picked the older one. Within one day the document committed last is the newest;
+    one not committed yet is newer than any committed one."""
+    import subprocess
+    d = Path(artifacts_dir or ".")
+    rows = []
+    for p in d.glob(f"epic-{epic}-retro-*.md"):
+        m = re.search(r"-retro-(\d{4}-\d\d-\d\d)(.*)\.md$", p.name)
+        rows.append((m.group(1) if m else "", m.group(2) if m else p.name, p))
+    if not rows:
+        return None, []
+    day = max(r[0] for r in rows)
+    same = [r for r in rows if r[0] == day]
+    if len(same) == 1:
+        return str(same[0][2]), []
+
+    def order(r):
+        try:
+            g = subprocess.run(["git", "log", "--diff-filter=A", "--format=%ct", "--", r[2].name], cwd=str(d),
+                               capture_output=True, text=True)
+            times = [int(x) for x in g.stdout.split()] if g.returncode == 0 else []
+        except (OSError, ValueError):
+            times = []
+        if times:
+            return (0, min(times), r[1])
+        return (1, r[2].stat().st_mtime, r[1])
+
+    same.sort(key=order)
+    return str(same[-1][2]), [str(r[2]) for r in same[:-1]]
 
 
 # ---------------------------------------------------------------------------

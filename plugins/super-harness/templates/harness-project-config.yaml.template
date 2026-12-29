@@ -52,6 +52,16 @@ retro_gate: 'warn'
 #   block — 先跑 codex-catchup 补上，补不上就停下，不跑 retro
 codex_skip_gate: 'warn'
 
+# 发版、演练这类要等 codex 补齐的 story，写 key 或 glob（issue #63），例如 ['*-release-*', '10-7-*']。
+# 派发它们之前，所在 epic 还有没补跑的 codex-skipped marker 时按上面的 codex_skip_gate 处理：
+# warn 只提示，block 先补跑、补不上不派发。空 = 只在 epic retro 之前检查。
+codex_gate_stories: []
+
+# deferred-work 桶的 hard threshold（issue #59）。只写要改的桶，没写的用默认值：
+# epic-6 30、v0.2+ 40、v1.0+ 30（含 v2.0+）、sandbox 25。update 不会覆盖这里。
+# deferred_bucket_thresholds:
+#   v0.2+: 43
+
 # 挂起状态：sprint-status 里暂时不开发、但要留在板上的 story 用的自定义状态
 # （例如等另一条主线契约定稿的占位 story、等规格补齐的 story）。这些 story
 # 不派发，不挡 epic 屏障，也不挡 epic retro；retro 报告里以 EPIC_PARKED= 单列。

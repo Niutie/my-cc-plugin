@@ -70,6 +70,23 @@ dispatch prompt 头部可能有一段 `## Deferred-work 待消化提示（auto-i
 `defer` 结论写进 spec frontmatter 的 `deferred:` 列表，harness 的 build-sync
 会把它们导入 ledger（`FU-<X.Y>.B<n>`，source `build-auto-of-<X.Y>`）。
 
+**把工作交给别的 story 时，一律写成 `deferred:` 的一项**（issue #49），`location` 以 `Story X.Y` 开头：
+
+```yaml
+deferred:
+  - summary: 流式循环外层 request 行的回填还没做
+    location: Story 17.5（usage 回填）
+    evidence: 计费口径要用外层行的 token 数，本 story 只写内层
+```
+
+只写在 Never、C-n 或正文里的「归 Story X.Y」不会进账本。并行时对方看不到你的 spec，
+你也看不到它的，两边互相推给对方时，只有这一项能让 harness 查出来。
+
+**后面的阶段把某条延后项修掉了**（follow-up review、codex 修复），在那一条上加
+`resolved_by: <谁修的，如 follow-up F2>`；只修了一部分再加 `status: partial`；已经有
+FU 管着同一件事的写 `covered_by: FU-X.Y.Z`。build-sync 按它导入，不会留下一条已经
+修好的 pending。在正文里写「不要新建 FU」不起作用（issue #58）。
+
 ## 4. cross-story artifacts 声明
 
 spec 的 Tasks 要求改**不属于本 story** 的 `{implementation_artifacts}/*.md`
@@ -102,6 +119,16 @@ planning_artifacts:
 
 约束：只限 `planning-artifacts/` 子树，`.md` 结尾，禁 `..` 和绝对路径；只声明
 Tasks 真正要求回写的文件。其它兄弟子树（brainstorming/ research/）不在豁免内。
+
+## 5.5 给外部 codex review 的声明（可选，issue #56、#60）
+
+```yaml
+codex_exclude_commits: [3f2a91c0d4e5]   # 原样复制进来的种子、vendor 导入，不送审
+codex_focus: document                    # 或 code；不写时按改动的文件自动判断
+```
+
+`codex_exclude_commits` 只列内容原样来自别处的提交，所以这类复制要单独成一个提交，
+不要和自己写的代码混在一起。没有这种提交就不写。
 
 ## 6. Epic 第一个 story 的继承段（C7）
 

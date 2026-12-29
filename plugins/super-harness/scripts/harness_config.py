@@ -458,6 +458,91 @@ def get_fullstack_review_steps() -> list[dict[str, str]]:
     return out
 
 
+def _top_level_list(key: str) -> list[str]:
+    """Top-level `key: [a, b]` or a `- a` block list of plain strings."""
+    out: list[str] = []
+    in_list = False
+    for line in _read_lines() or []:
+        if not in_list:
+            m = re.match(rf"^{re.escape(key)}:\s*(.*)$", line)
+            if not m:
+                continue
+            raw = m.group(1).strip()
+            if raw.startswith("["):
+                inner = raw[1:raw.rfind("]")] if "]" in raw else raw[1:]
+                out = [x.strip().strip("'\"") for x in inner.split(",")]
+                break
+            raw = _strip_yaml_scalar(raw)
+            if raw:
+                out = [raw]
+                break
+            in_list = True
+            continue
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        if not st.startswith("- "):
+            break
+        out.append(_strip_yaml_scalar(st[2:]))
+    return [x for x in out if x]
+
+
+def get_codex_gate_stories() -> list[str]:
+    """Top-level `codex_gate_stories:` — story keys or globs (release stories) that
+    wait for the codex catch-up of their epic (issue #63)."""
+    return _top_level_list("codex_gate_stories")
+
+
+# Buckets with a hard threshold (deferred-work schema §3.2); a project overrides
+# single values with `deferred_bucket_thresholds:` (issue #59).
+DEFAULT_BUCKET_THRESHOLDS = {"epic-6": 30, "v0.2+": 40, "v1.0+": 30, "sandbox": 25}
+
+
+def _parse_bucket_thresholds() -> tuple[dict[str, int], list[str]]:
+    vals: dict[str, int] = {}
+    errors: list[str] = []
+    pairs: list[tuple[str, str]] = []
+    in_map = False
+    for line in _read_lines() or []:
+        if not in_map:
+            m = re.match(r"^deferred_bucket_thresholds:\s*(.*)$", line)
+            if not m:
+                continue
+            raw = _strip_inline_comment(m.group(1)).strip()
+            if raw.startswith("{"):
+                pairs = [tuple((p.partition(":")[0], p.partition(":")[2])) for p in raw.strip("{}").split(",") if p.strip()]
+                break
+            if raw:
+                errors.append(f"deferred_bucket_thresholds 要写成「桶: 数字」的映射，现在是 {raw!r}")
+                break
+            in_map = True
+            continue
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        if not line[0].isspace():
+            break
+        k, _sep, v = st.partition(":")
+        pairs.append((k, v))
+    for k, v in pairs:
+        k, v = _strip_yaml_scalar(k.strip()), _strip_yaml_scalar(v.strip())
+        if k not in DEFAULT_BUCKET_THRESHOLDS:
+            errors.append(f"deferred_bucket_thresholds.{k}：没有这个带阈值的桶（可用：{'、'.join(DEFAULT_BUCKET_THRESHOLDS)}）")
+        elif not re.fullmatch(r"\d+", v):
+            errors.append(f"deferred_bucket_thresholds.{k}：{v!r} 不是非负整数")
+        else:
+            vals[k] = int(v)
+    return vals, errors
+
+
+def get_deferred_bucket_thresholds() -> dict[str, int]:
+    """Plugin defaults, overridden by the valid entries of the project config."""
+    vals, errors = _parse_bucket_thresholds()
+    for e in errors:
+        _warn(e + "；这一项用默认值")
+    return {**DEFAULT_BUCKET_THRESHOLDS, **vals}
+
+
 def get_parked_statuses() -> tuple[str, ...]:
     """Top-level `parked_statuses:` — sprint-status story statuses that mean
     "kept on the board, not to be developed for now" (placeholders waiting for
@@ -522,6 +607,7 @@ def check_config() -> list[str]:
                     re.compile(d["regex"])
                 except re.error as e:
                     errors.append(f"extra.path_classifiers 第 {n} 项 regex 编译失败（{d['label']}）: {e}")
+    errors.extend(_parse_bucket_thresholds()[1])
     for key in ("verification_commands", "project_context"):
         _, err = _parse_extra_text(key)
         if err:

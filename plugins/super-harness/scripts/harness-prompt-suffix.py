@@ -269,6 +269,17 @@ BUILD_CONTRACT_BLOCK = f"""**bmad-build-auto 调度契约（harness 强制）**�
 5. 不要改 `{_ARTIFACTS_REL}/sprint-status.yaml`（harness build-sync 统一推进）；新的延后项走 spec frontmatter `deferred:`，不要直接写 `{_DEFERRED_WORK_REL}`（spec Tasks 要求翻转既有 FU 状态的除外）。
 6. 若 bmad-build-auto 因 `uv` 不可用、`no subagents` 等环境原因 HALT，原样报告它的输出，不要绕过它直接实现代码。"""
 
+# Issue #53: after #46 the internal review still found almost no high (uag-duo epic 7: 481
+# findings, 0 high; codex on the same stories 28, 5 high). #46 covers calls into other
+# modules; what was left were problems inside one module that only show when one thinks
+# about the running system, and findings rejected because the fix would be "a new mechanism".
+BUILD_SEVERITY_BLOCK = """**review 的运行场景和定级（issue #53）**：同样在 step-04 和 B3 生效。
+
+1. 启动 edge-case-hunter、verification-gap 和项目自己加的层时，prompt 末尾再接一段：「把这次改动放到真实运行环境里想一遍，diff 涉及哪几项就查哪几项：两个请求同时第一次写（先查后写有没有锁或唯一约束，数量上限会不会被并发突破）；多步流程做到一半进程被杀、超时或重试；重启、升级、回滚之后旧数据和旧配置还在；同一台机器或同一个库上有另一套部署（清理、恢复、按名字查找会不会碰到别人的）；请求被重定向或走代理时，令牌和内部头会不会带到别的主机；被拒绝的请求量很大时，写库、起协程、占连接有没有上限。每条写出具体的触发步骤。」
+2. triage 按后果定级，和修起来多大无关：能越权、泄漏凭据、丢数据或写坏数据、让计费出错、拖垮服务的是 high；要特定条件才触发的不因此降级，把条件写出来即可。
+3. 「要新增机制」「超出本 story 范围」「改动太大」说的是修复成本，不能当 reject 的理由。finding 成立就保留原来的严重度：范围内能修的修掉，修不了的 defer 进 `deferred:` 并写上 `severity`。reject 只用于 finding 本身不成立。
+4. 以「实际不会发生」为由 reject 时，写出触发它需要的具体条件，以及代码里哪一处排除了这个条件（文件和行号）。写不出来就按成立处理。"""
+
 # Issue #46: on frontend-only diffs the internal review judged backend-contract
 # bugs false (the callee is not in the diff): 401 findings, 0 high; codex found
 # 22 high on the same stories. The triage runs in the agent that runs
@@ -279,6 +290,13 @@ BUILD_REVIEW_CONTRACT_BLOCK = """**review 里的跨模块调用（issue #46）**
 1. diff 调用了别的模块的接口（前端调后端 API、服务调别的服务、调共享库里的写操作）时，问题常出在被调用方怎么实现，而 diff 里只有调用方。启动各 review 层子 agent 时，在 edge-case-hunter、verification-gap 和项目自己加的层（blind-hunter 按设计只看 diff，不加）的 prompt 末尾接上这一段：「diff 调用了别的模块的接口时，找到被调用接口的实现读一遍：它接受什么样的请求（参数、必填项、范围字段如 org_id）、按什么范围取数据或判权限、有哪些副作用（级联删除、状态翻转、凭据轮换、整包覆盖）、失败或结果未知时返回什么。按被调用方的真实行为判断这次调用对不对，引用被调用方的文件和行号。」triage 核实这类 finding 时，你自己也要读被调用接口的实现，不能只看 diff 里的调用方。
 2. triage 把一条 finding 判成 `false`、或因为「被调用方会处理」「后端只看某个字段」之类的理由 reject 时，证据里要写出被调用方代码的文件和行号（如 `services/org/scope.go:88-104`），说明那段代码为什么让 finding 不成立。写不出被调用方的位置，就判 `maybe-false`，按 step-04 的规则写清楚要查什么才能定论（如果成立会是 medium 或 high 的，照常走 defer 记进 spec 的 `deferred:`），不要判 `false`。
 3. 被判 `false` 的 finding，不要为它补测试用例去钉住当前的实现形状（例如断言「请求不带 org_id」）。这样的用例会把一个可能错误的请求形状固定下来，以后谁修它谁就得先改测试。需要补测试的，只补 finding 和代码都认可的行为。"""
+
+# Issue #49, #58: what build-sync can read is the frontmatter, not the prose.
+DEFERRED_STATE_BLOCK = """**延后项写在 frontmatter 里（issue #49、#58）**：把工作交给别的 story 时，一律写成 spec frontmatter `deferred:` 的一项，`location` 以 `Story X.Y` 开头，不要只写在 Never、C-n 或正文里。这一轮把以前某条 `deferred:` 修掉了（follow-up review 常见），在那一条上加 `resolved_by: <哪一轮、哪条 finding>`，只修了一部分的再加 `status: partial`；已经有 FU 管着同一件事的加 `covered_by: FU-X.Y.Z`。不要删条目，导入按位置编号。"""
+
+# Issue #57: a command left behind by a sub-agent brought a throw-away environment
+# back up after the story was closed out.
+BACKGROUND_BLOCK = """**后台命令和一次性环境（issue #57）**：要在后台跑的命令（开发服务器、`dev/up.sh` 之类起环境的脚本）用 `python3 .claude/harness/scripts/superh.py bg <story key> -- <命令>` 起，不要用 `&`、`nohup` 或后台 Bash；它登记进程、把输出写进文件（`LOG=`），收尾时能一起结束。返回之前跑 `python3 .claude/harness/scripts/superh.py leftovers <story key> --stop`，自己起的容器和 compose 项目自己停掉，在返回报告里写一行「没有留下后台进程」或者留下了什么、为什么。你派的子 agent 也遵守这一条，派它时把这一段带上。"""
 
 BUILD_DEFERRED_NOTICE_BLOCK = """**Deferred-work 注入提示（C11）**：「Build intent」里可能带一段 `## Deferred-work 待消化提示（auto-injected by C11）`，由主 agent 用 `grep_pending_deferred_for_story.sh <KEY>` 生成，列出 target 指向本 story、仍 open 的 FU 条目；`[epic-backlog]` 之后是本 epic 没指定 story 的遗留项（`[target:Epic N]`），门槛更高，本 story 本来就要改到那块代码才纳入。它是规划阶段的参考上下文，不是额外目标：按 `bmad-build-auto-suffix.md` §3 处理（自然范围内的写成 task + ledger 翻转 task，会膨胀范围的放过）。为空时跳过。"""
 
@@ -316,7 +334,7 @@ FLAKY_BLOCK = """**全量测试按负载抖动处理时要留下依据（issue #
 python3 .claude/harness/scripts/superh.py flaky <story key> --test '<失败的用例名>' --excerpt-file <存着失败输出的文件>
 ```
 
-- 每个失败的用例一个 `--test`，名字写成测试框架报出来的全名（如 `crate::mod::tests::waits_for_event`、`TestFoo/sub_case`）。`--excerpt-file` 放失败输出里关键的那几行（断言、超时、panic 信息），没有文件就用 `--excerpt '<几行原文>'`。命令会自己记下当时的 load average、CPU 数，以及本流水线同时在跑的命令（输出里的 `CONCURRENT=` 行）。
+- 每个失败的用例一个 `--test`，名字写成测试框架报出来的全名（如 `crate::mod::tests::waits_for_event`、`TestFoo/sub_case`）。`--excerpt-file` 放失败输出里关键的那几行（断言、超时、panic 信息），没有文件就用 `--excerpt '<几行原文>'`。摘录是空的会被拒收（`STATUS=halt`，issue #61）：回日志里重新摘；日志确实没留下来才用 `--no-excerpt '<为什么>'`。命令会自己记下当时的 load average、CPU 数，以及本流水线同时在跑的命令（输出里的 `CONCURRENT=` 行）。
 - 说不出是哪个用例失败的（输出被截断、没留下来），不能按抖动处理：重跑一次全量测试拿到用例名；还是拿不到就按失败处理。
 - 命令输出 `REPEATED=` 时，这个用例已经在别的 story 里被判为抖动过，在返回报告里写一句，不要自己改用例或跳过它。
 - 在 spec 的验证记录（`## Auto Run Result` 或 Verification）里写一行：哪些用例按负载抖动处理、单独重跑通过、当时的 load average，`CONCURRENT=` 列出了流水线自己的命令时也写上。"""
@@ -514,12 +532,17 @@ def build_suffix(stage: str) -> str:
                   FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK, BUILD_SELF_REPORT_BLOCK, done, BUILD_ANSWER_POLICY_NOTE,
                   ANSWER_POLICY_BLOCK]
         blocks.insert(1, BUILD_REVIEW_CONTRACT_BLOCK)
+        blocks.insert(2, BUILD_SEVERITY_BLOCK)
+        blocks.insert(3, DEFERRED_STATE_BLOCK)
+        blocks.insert(-3, BACKGROUND_BLOCK)
         return "\n\n---\n\n".join(blocks)
     if stage == "implement":
-        blocks = [Q6_FULLSTACK_REVIEW_BLOCK, IMPLEMENT_MARKER_BLOCK, *slot, *heavy, *sub, FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK,
+        blocks = [Q6_FULLSTACK_REVIEW_BLOCK, IMPLEMENT_MARKER_BLOCK, *slot, *heavy, *sub, BACKGROUND_BLOCK, FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK,
                   done, ANSWER_POLICY_BLOCK]
         return "\n\n---\n\n".join(blocks)
     blocks += slot + heavy + sub
+    if stage in ("4", "chore"):
+        blocks.append(BACKGROUND_BLOCK)
     if stage in RESUME_STAGES:
         blocks.append(resume_block(stage))
     if stage in DEFERRED_SCAN_STAGES:

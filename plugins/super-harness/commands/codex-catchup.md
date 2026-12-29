@@ -20,8 +20,8 @@ allowed-tools: Bash, Read, Edit, Write, Task, AskUserQuestion
 **与主流水线（run-inline / run）的关系**：
 
 - catchup 只补 codex review + fix，不重跑 bmad-build-auto、不动 retro。已经 done 的 story 也能
-  catchup——fix commit 直接落在 done 之后，作为后期 QA（不再追加 follow-up review；需要的话
-  用户可以自己对 spec 跑一次 `bmad-build-auto` 或 `bmad-code-review`）。
+  catchup——fix commit 直接落在 done 之后，作为后期 QA。修复提交会再过一次 codex（§4.8），
+  不重跑 bmad-build-auto 的 follow-up review。
 - **codex 仍不可用时拒绝运行**：本命令开头会跑 `check_codex_availability.sh` 探测；不可用直接
   halt，告诉用户什么时候可以再试。绝不静默重跳过。
 
@@ -178,9 +178,10 @@ echo "HEAD_NOW=$HEAD_NOW"
 
 **(b) 跑 review**：
 
-- `<STAGE2_BASE>` ← marker JSON 里的 `stage2_base_sha` 字段；缺失则依次 fallback：spec
-  frontmatter `baseline_revision`（新流水线）→ `harness-state.py <KEY>` 的 `stage2_base_sha`
-  （旧流水线）→ `git rev-parse harness/<KEY>/start`
+- `<STAGE2_BASE>` ← `python3 .claude/harness/scripts/harness-state.py <KEY> --codex-base` 输出的
+  `STAGE2_BASE=`，不要自己从 marker 里取。它依次看 marker 的 `stage2_base_sha`、spec 的
+  `baseline_revision`、`harness/<KEY>/stage2-base`、`harness/<KEY>/start`；前几个记的是合流 rebase 之前的
+  起点时改用 start tag，输出 `WARN=`（issue #48，否则别的 story 的提交会算进这次 review）。`WARN=` 转告用户
 - 在**主仓库**根目录跑（报告必须写进主仓库的
   `_bmad-output/implementation-artifacts/<KEY>.codex-review.md`，绝不写进临时 worktree）：
 
@@ -206,6 +207,11 @@ echo "HEAD_NOW=$HEAD_NOW"
     `CODEX_STATUS:` 行 → 先按 `pipeline.md §1 B2.2`「超时先重试一次」重跑一次：同样的参数（包括 `--cwd` /
     `--window-degraded`）加 `--timeout 1500 --detach`，再反复 `--wait-job <CODEX_JOB>` 直到不是 `running`。
     重试后仍是 `timeout` → halt + §6 模板。
+  - `CODEX_STATUS: started`（退出码 3）→ diff 太大，脚本自己转到了后台，反复 `--wait-job <CODEX_JOB>` 等结果
+    （`pipeline.md §1 B2.2`「大 diff」）。临时 worktree 等它结束之后再 remove。
+  - `CODEX_STATUS: filtered`（`CODEX_REASON=content_filter`，退出码 2）→ 原样重跑一次。再被拒时，没带 `--split` 的改用
+    `--split 20` 重来一遍，把被拒的范围缩到一批；带着 `--split` 的，那一批跳过，接着跑剩下的批次，最后合成报告时
+    加 `--allow-missing`（见 (c)）。所有批次都被拒 → halt + §6 模板。
   - `CODEX_STATUS: quota` / `auth` / `unavailable`（退出码 2）→ halt + §6 模板，不重试。
   - halt 时故障 reason 填 `CODEX_REASON=`（超时打断填 `timeout`），输出里有 `PARTIAL_SAVED=` 的把路径写进
     §6 模板：codex 已经看到的东西存在 `.git/super-harness/codex-partial/` 下，下次补跑或人工核对时用。
@@ -240,6 +246,10 @@ codex 的提示里会写明只审这批路径。每批的结果按 (b) 的规则
 bash .claude/harness/scripts/run_codex_review.sh --merge-batches --key "<KEY>" --base "<STAGE2_BASE>" \
     [--cwd "<CATCHUP_WT>"] [--window-degraded]
 ```
+
+有批次一直被内容过滤拒答时加 `--allow-missing`：报告里写明哪几批、哪些路径没有外部 review，frontmatter 有
+`batches_missing:`。完成报告里把这些路径告诉用户，建议人工看一遍，marker 照常归档。超时、额度这类原因缺的批次
+不用它，照旧 halt。
 
 它把各批的 codex 输出按批次拼成 `_bmad-output/implementation-artifacts/<KEY>.codex-review.md`（frontmatter 多一行
 `batches: <N>`，`findings:` 是各批之和），输出和一次成功的 review 一样（`CODEX_STATUS: ok`、`CODEX_FINDINGS=`、
@@ -293,7 +303,27 @@ stage 4 的 expected 产物清单已含 `<KEY>.codex-skipped.json`（删除态�
 `story(<KEY>): apply codex review fixes` commit 里收口，不留未提交残留（下一条 story 的
 §4.2 检查、下一次 run-inline / run 启动时的 porcelain 扫描都不会再撞上）。
 
-把"已 catchup 完成 <KEY>"通报用户。
+### 4.8 复核这次的修复（issue #63）
+
+`CODEX_FINDINGS` ≥ 1 时做。补跑的修复直接落在 done 之后，没有 follow-up review，以前只跑过定向测试。把这一次的
+修复提交单独交给 codex 再审一遍：
+
+```bash
+FIX_HEAD="$(git rev-parse HEAD)"                       # §4.7 的提交
+bash .claude/harness/scripts/run_codex_review.sh --key "<KEY>" --base "${FIX_HEAD}~1" --spec "<spec 路径>" \
+    --out "$(git rev-parse --path-format=absolute --git-common-dir)/super-harness/codex-catchup/<KEY>.recheck.md"
+```
+
+HEAD 就是修复提交，不用临时 worktree。按 §4.3 (b) 的规则分支，区别是失败时不 halt：写进完成报告「修复没有复核」。
+
+- 0 条 → 记一行「修复已复核，无 finding」。
+- 有 finding → spawn 一个 fresh general-purpose subagent 处理（prompt 同 §4.5，report 换成上面这个文件，处理记录写进 spec
+  的 `### Codex Catchup Recheck` 段，每条一行 `- [R-<n> <严重度>] <短描述> — fixed|wontfix|deferred: <说明>`），然后再跑一次
+  `harness-commit.py 4 <KEY>`。这一轮的修复不再复核，只做一轮。
+- 修复改到运行时路径（不只是测试、文档）的，subagent 的 prompt 里要求实跑：定向测试，或者在能起的环境里走一遍受影响的
+  流程，把命令和结果写进处理记录。环境起不来的，写明没有实跑。
+
+把"已 catchup 完成 <KEY>"通报用户，附上复核结果。
 
 ## 5. 完成报告
 
@@ -303,6 +333,8 @@ stage 4 的 expected 产物清单已含 `<KEY>.codex-skipped.json`（删除态�
 ✓ Codex catchup 完成
    resolved : <count> 条
    skipped  : <count> 条（如有 halt 中途退出）
+   修复复核 : <每条 story 一行：无 finding / 处理了 N 条 / 没有复核（原因）>
+   没审到的 : <内容过滤拒答的批次和路径，没有就省略这一行>
    resolved 标记文件已归档为 *.codex-skipped.resolved.json（已随各 story 的 stage 4 commit 入库 — 留作审计）。
 ```
 
@@ -318,7 +350,7 @@ stage 4 的 expected 产物清单已含 `<KEY>.codex-skipped.json`（删除态�
 │                                                                  │
 │   故障 story  : <KEY>                                            │
 │   故障 stage  : 3 / 4                                            │
-│   故障 reason : quota_exhausted / auth_failed / timeout / stalled │
+│   故障 reason : quota_exhausted / auth_failed / timeout / stalled / content_filter │
 │   中间结果    : <PARTIAL_SAVED 路径，没有就省略这一行>          │
 │                                                                  │
 │ 已 resolve 的 N 条 marker 已归档（不会重跑）。                   │

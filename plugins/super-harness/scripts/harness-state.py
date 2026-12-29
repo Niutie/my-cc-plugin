@@ -1230,9 +1230,64 @@ def codex_skipped_markers(epic=None):
     return out
 
 
-def emit_codex_skipped(epic=None):
-    """`--codex-skipped [--epic N]`: what the retro gate and the board need."""
+def emit_codex_base(key):
+    """`<KEY> --codex-base`: the review base codex-catchup uses (issue #48).
+
+    A marker written for a lane that integrate rebased recorded the commit the lane
+    was cut from, so `base..head` also covered the stories merged in between. The
+    start tag was moved onto the sprint commit the lane really sits on; when it
+    descends from the recorded base, it is the right one."""
+    def sha(rev):
+        r = run(["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"])
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    def older(a, b):
+        return a != b and run(["git", "merge-base", "--is-ancestor", a, b]).returncode == 0
+    cands = []
+    for suffix in (".codex-skipped.json", ".codex-skipped.resolved.json"):
+        try:
+            with open(f"{ARTIFACTS_DIR}{key}{suffix}", "r", encoding="utf-8") as f:
+                cands.append(("marker", str((json.load(f) or {}).get("stage2_base_sha") or "")))
+        except (OSError, ValueError, AttributeError):
+            pass
+    md = _story_md(key)
+    if os.path.exists(md):
+        cands.append(("spec", str(harness_spec.parse_frontmatter(md).get("baseline_revision") or "")))
+    cands.append(("stage2-base", f"refs/tags/harness/{key}/stage2-base"))
+    start = sha(f"refs/tags/harness/{key}/start")
+    base, src, warn = "", "", []
+    for name, rev in cands:
+        got = sha(rev) if rev else ""
+        if got:
+            base, src = got, name
+            break
+        if rev and name != "stage2-base":
+            warn.append(f"{name} 里记的 base {rev[:12]} 在仓库里找不到，改用下一个来源")
+    if not base:
+        base, src = start, "start-tag"
+    elif start and older(base, start):
+        warn.append(f"{src} 里记的 base {base[:12]} 是合流 rebase 之前的起点，改用 harness/{key}/start（{start[:12]}），"
+                    "否则别的 story 的提交会算进这次 review")
+        base, src = start, "start-tag"
+    if not base:
+        print("STATUS=halt")
+        print(f"REASON=找不到 {key} 的 review 起点（marker、spec、harness/{key}/start 都没有）")
+        sys.exit(1)
+    print(f"STAGE2_BASE={base}")
+    print(f"STAGE2_BASE_SOURCE={src}")
+    for w in warn:
+        print(f"WARN={w}")
+
+
+def emit_codex_skipped(epic=None, before=None):
+    """`--codex-skipped [--epic N | --before KEY]`: what the retro gate, the release
+    story gate (issue #63) and the board need."""
     import harness_config
+    if before:
+        import fnmatch
+        globs = harness_config.get_codex_gate_stories()
+        epic = harness_spec.epic_of_key(before)
+        print("GATE_STORY=" + ("yes" if any(fnmatch.fnmatchcase(before, g) for g in globs) else "no"))
     marks = codex_skipped_markers(epic)
     for key, d in marks:
         print(f"CODEX_SKIPPED={key} reason={d.get('reason') or '?'} skipped_at={d.get('skipped_at') or '?'}")
@@ -1266,6 +1321,10 @@ def main():
     parser.add_argument("--codex-skipped", action="store_true",
                         help="list unresolved <KEY>.codex-skipped.json markers + CONSECUTIVE= + GATE= (issue #44)")
     parser.add_argument("--epic", default=None, help="(with --codex-skipped) only this epic")
+    parser.add_argument("--before", default=None, metavar="KEY",
+                        help="(with --codex-skipped) this story is next: its epic's markers + GATE_STORY= (codex_gate_stories)")
+    parser.add_argument("--codex-base", action="store_true",
+                        help="print the codex review base of <key> (STAGE2_BASE=, issue #48)")
     parser.add_argument("--stage", type=int, choices=[1, 2, 3, 4, 5, 6],
                         help="(with --resume-prompt or --halt-recovery-check) which stage to inspect")
     args = parser.parse_args()
@@ -1275,10 +1334,13 @@ def main():
             print(k)
         return
     if args.codex_skipped:
-        emit_codex_skipped(args.epic)
+        emit_codex_skipped(args.epic, args.before)
         return
     if not args.key:
         parser.error("story key is required (except with --in-flight)")
+    if args.codex_base:
+        emit_codex_base(args.key)
+        return
     if args.story_md:
         print(_story_md(args.key))
         return

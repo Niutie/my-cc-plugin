@@ -78,10 +78,13 @@ launch 时会清掉从调度者会话继承来的 `CLAUDECODE`、`CLAUDE_CODE_SE
 |---|---|---|
 | `run.json` | 调度者（`start-run`） | 本次运行固定的 sprint 分支、`--slots` 覆盖值、`--epic` 限定的 epic（`epics`，issue #38） |
 | `dispatcher.lock` | 调度者（`start-run` 取得，`end-run` 释放） | 持有调度权的会话：pid 和进程启动时间。见 §4.3 |
-| `lanes/<KEY>.json` | 调度者（prepare / integrate / mark / retry / cleanup / abandon） | phase、分支、worktree、rebase 的 onto、要搬的 tag、自动消解记录；prepare / integrate 进行中的标记（pid、启动时间、子进程组）和被打断的次数；held 时的 `hold_kind` / `hold_reason`；合流时的记录：worker 说没跑完的验证（`worker_verify`）、合流验证的结果（`verify_result`）、rebase 时内容变了的提交（`rewritten_changed`）和它们的检查结果（`rebase_checked`）、`integrate_hook_command` 改过 lane（`hook_changed`） |
+| `lanes/<KEY>.json` | 调度者（prepare / integrate / mark / retry / cleanup / abandon） | phase、分支、worktree、rebase 的 onto、要搬的 tag、自动消解记录；prepare / integrate 进行中的标记（pid、启动时间、子进程组）和被打断的次数；held 时的 `hold_kind` / `hold_reason`；合流时的记录：worker 说没跑完的验证（`worker_verify`）、合流验证的结果（`verify_result`）、rebase 时内容变了、只有上下文变了、账本自动合并过、解过冲突的提交（`rewritten_changed`、`rewritten_context`、`rewritten_ledger`、`rewritten_conflict`，issue #52）和它们的检查结果（`rebase_checked`）、`integrate_hook_command` 改过 lane（`hook_changed`） |
 | `lanes/<KEY>.proc.json` | `launch` 包装进程 | pid、session id、attempt、退出码、最后的 result 文本、花费、worker 实际用的模型（stream 的 init 事件）、没带 harness 后缀的派发（`suffix_missing`） |
 | `lanes/<KEY>.result.json` | worker（`superh report`） | status、summary、codex 跳过原因、follow-up 提示、halt 原文；B1 的验证没跑完时 `verify: incomplete` 和 `verify_note`（issue #45） |
 | `logs/<KEY>.attempt-N.*` | `launch` | 渲染后的 prompt、stream-json 全量日志、stderr |
+| `logs/<KEY>.launch.out`、`<KEY>.integrate.out` | `launch`、`integrate` | 脱离调用方运行时的完整输出（issue #61），见下 |
+| `logs/<KEY>.verify-<时间>.log`、`<KEY>.integrate-error-<时间>.log` | `integrate` | 合流验证失败时的完整输出；脚本内部错误的调用栈（issue #52、#61） |
+| `bg/<KEY>.json`、`bg/<KEY>.*.log` | `bg` | 子 agent 用 `superh.py bg` 起的后台命令和它们的输出，`leftovers` 按它列出和结束（issue #57） |
 | `lanes/<KEY>.reopen.json` | worker（`superh reopen`） | 本 story 自己重开 spec 的次数（按推荐项代答最多 2 次，验证超时重跑 1 次） |
 | `lanes/<KEY>.notes.json` | `reopen` / `resume` / `override` | 还没有 spec 时的答复，下一次渲染 worker prompt 时带进 B1 intent |
 | `decisions.json` | worker（`reopen`）、调度者（`decide`、`resume`）、`launch` / `integrate`（漏后缀的派发、spec 里的待确认项）、用户（`confirm`、`override`） | 决策收件箱。这是唯一一个多写入者的文件，所有写入都在同一把 flock 下做完整的读改写。`kind`：`decision`（reopen 代答）、`dispatcher`、`audit`（漏后缀）、`spec`（worker 写在 spec `### 待用户确认` 段的取舍，带 `spec_ref` 和可选的 `merged_into`；`options` 只放没采用的备选，其他 kind 的 `options` 含采用项） |
@@ -97,6 +100,8 @@ launch 时会清掉从调度者会话继承来的 `CLAUDECODE`、`CLAUDE_CODE_SE
 | `lanes/<KEY>.keep-<n>.patch` | `keep-patch` | B1 bad_spec 回环回退代码之前存下的实现（issue #34）。retry 时工作树里没有这些改动的，worker prompt 会指向它；cleanup 时删掉 |
 | `lanes/<KEY>.spec-backup.md` | `launch`（开始和结束时）、`retry` | 这一路 spec 的上一份正常副本，`lane.spec_backup` 记着路径和大小；从它恢复时原来的短版本另存为 `lanes/<KEY>.spec-short-<时间>.md` |
 | `suffix/<stage>-<hash>.md` | `harness-prompt-suffix.py --file` | 子 agent prompt 后缀全文，按内容 hash 命名，所有 worktree 共用 |
+
+`launch` 和 `integrate` 由调度者放在后台 Bash 调用里执行，而 Claude Code 会在时限到了之后结束整个进程组（默认 30 分钟），以前 worker 跟着没了（issue #61）。现在命令行进程只是一个转述者：它用 `start_new_session` 起真正干活的进程，输出写进 `logs/<KEY>.<命令>.out`，自己把文件内容拷到 stdout 并传回退出码。proc 记录和 `op` 标记里存着转述者的 pid（`follower`），它没了而干活的进程还在时，tick 就认为没人会收到结束通知，把 lane 放进 `orphaned`。设 `SUPERH_NO_DETACH=1` 时照旧在前台运行。
 
 superh 写的文件（上表的状态文件，以及合流时写进 lane worktree 的 `deferred-work.md`、spec 末尾的 hash 对应表、codex 报告的 `head_rebased:`、reopen 改写的 spec）都先写同目录的临时文件再 rename，磁盘写满或进程被杀时旧文件保持原样，不会留下截断的文件（issue #31）。`harness-commit.py`、`sprint-status.py` 写 sprint-status.yaml 和账本时本来就是这样。
 
@@ -212,9 +217,10 @@ build-verify 只审计提交区间，不跑测试。两条 lane 各自在 B1 里
 
 - 默认（`verify_when: rebased`）只在这一路确实被 rebase 到更新的 sprint 提交上时才跑，没 rebase 的 lane 树没变，按 B1 测过算。`verify_when: always` 每一路都跑。
 - B1 的验证并不总能跑完：磁盘不够、共用的编译目录在编译中途被挪走，worker 照样回报 ready，只在 spec 里写明哪些测试没跑（issue #45）。worker 回报时带 `--verify incomplete --note "<没跑的测试>"` 的，不论 rebase 与否都跑；`integrate_hook_command` 改动了 lane 的也跑。没配 `verify_command` 时没法补跑，integrate 输出 `WARN=`，看板列着这一路，直到这个 epic 的 retro done；ready 还没合流的这种 lane，看板在它那一行后面标「验证没跑完」。
-- 输出 `VERIFY_REASON=rebased|always|worker-incomplete|hook-changed`（跑了才有）和 `VERIFY=passed|failed|skipped-unset|skipped-not-rebased`。
+- 输出 `VERIFY_REASON=rebased|always|worker-incomplete|hook-changed|repair`（跑了才有）和 `VERIFY=passed|failed|skipped-unset|skipped-not-rebased`。
 - 超过 `verify_timeout_sec` 时结束整个进程组（SIGTERM，3 秒后 SIGKILL），算作验证失败，测试进程不会在 lane worktree 里继续跑。
 - 失败时 lane 记为 held，sprint 分支不动。在 lane worktree 里修好并 commit，再跑 `superh.py integrate <KEY>`。integrate 接受因验证失败而 held 的 lane，重新走 build-verify 和验证。
+- 没人进 lane 修的项目，用 `superh.py resume <KEY> --note "<要点>"` 交回 worker（issue #61）。spec 仍是 done，新 worker 的 prompt 带着失败输出、日志路径和要点，只修这一处；修完再合流时不论 `verify_when` 都跑 `verify_command`。每路最多 2 次，之后留给人。
 
 inline 模式没有这道门：B1 就在 sprint 分支那棵树上跑，测试已经覆盖。
 
@@ -228,7 +234,7 @@ rebase 改写了 lane 的每个提交，spec 里 follow-up、codex 处理记录�
 
 配了 `rebase_commit_check_command` 时，对每个内容变了的提交，用 `git worktree add --detach` 在 `worktree_root/.rebase-check-<KEY>` 检出它，在里面执行一次命令（例如只做语法检查，中间提交编不过会让以后的 bisect 停在那里），跑完删掉临时 worktree。失败时这一路记为 held（`rebase_check`），sprint 分支不动。人可以在 lane 里用 `git rebase -i` 把修补并进那个提交再重跑 integrate；决定接受这个中间提交时用 `integrate <KEY> --accept-rebase-check`。通过和接受过的提交记在 `rebase_checked` 里，重跑时不再检查。
 
-配对结果记在 lane 的 `rewrites`，输出 `REWRITTEN=<旧> → <新>`，并在合流验证通过后、ff 之前往 lane 里追加一个提交：spec 末尾加一张对应表（`### 合流 rebase 后的提交对应`），codex 报告 frontmatter 在 `head:` 后面加 `head_rebased:`。原文不改。这个提交被 hook 拒绝时只留 `WARN=`，不挡合流。spec 的 `baseline_revision` 是 lane 内提交时，integrate 另外输出 `BASELINE_REVISION_REBASED=`，B4 写 codex-skipped marker 时用它。
+配对结果记在 lane 的 `rewrites`，输出 `REWRITTEN=<旧> → <新>`；对应表的最后一列写明每个提交在 rebase 时变了什么、涉及哪些文件：改动行变了、账本自动合并、只有上下文变了、解过冲突（issue #52）。在合流验证通过后、ff 之前往 lane 里追加一个提交：spec 末尾加一张对应表（`### 合流 rebase 后的提交对应`），codex 报告 frontmatter 在 `head:` 后面加 `head_rebased:`。原文不改。这个提交被 hook 拒绝时只留 `WARN=`，不挡合流。spec 的 `baseline_revision` 是 lane 内提交时改成它的新 hash，是开 lane 时的 sprint 提交时改成 `onto`（issue #48），integrate 输出 `BASELINE_REVISION_REBASED=`，B4 写 codex-skipped marker 时用它。
 
 ### 7.7 几路共用的递增编号
 
@@ -321,6 +327,10 @@ marker 只在文件不存在时写，避免重跑时 `skipped_at` 变化把文�
 | 合流代码冲突 | conflict，rebase 现场保留在 lane worktree；输出 `CONFLICT_ATTEMPT=`、`CONFLICT_WITH=`、`MERGE_FIX=allowed|person` | 第一次冲突派子 agent。再次冲突时，只有上次冲突之后 sprint 分支又合入了改过这些文件的提交、总次数不超过 3 次，才再派一次；同一次 rebase 没解完的交给人（issue #33）。人工解决冲突并 `git add` 后再跑 `/super-harness:run`，tick 发现冲突文件都已解决，会把这一路送回 integrate，由它完成 `rebase --continue` |
 | 递增编号撞号（issue #35） | rebase 之前自动顺延，`RENUMBERED=`；顺延或 `sequence_renumber_command` 失败时 held（`sequence`），lane 退回顺延之前 | 手工改号（或修好命令）并 commit，重跑 `superh integrate <KEY>` |
 | rebase 时内容变了的提交没通过 `rebase_commit_check_command`（issue #45） | held（`rebase_check`），sprint 分支不动 | 在 lane 里 `git rebase -i` 修好那个提交后重跑 `superh integrate <KEY>`；接受它就加 `--accept-rebase-check` |
+| launch / integrate 的后台调用到时限被结束（issue #61） | 干活的进程在自己的会话里，不受影响；tick 把这一路放进 `orphaned` | 调度者起一个 `superh watch <KEY>` 接着等，结束后读 `LAUNCH_OUTPUT=` / `INTEGRATE_OUTPUT=` |
+| 合流验证失败（`verify_command` 或 build-verify） | held（`verify` / `build-verify`），sprint 分支不动，完整输出在 `VERIFY_LOG=` | 第一次由调度者 `superh resume <KEY> --note` 交回 worker 修（issue #61）；之后或环境问题由人处理 |
+| ff 成功之后的记录步骤出错（issue #52） | 不挂起：当场走 already-merged 分支补记，调用栈写进 `ERROR_LOG=` | 不用处理 |
+| 两路把延后项互相交给对方（issue #49） | 后合流的那一路输出 `MUTUAL_DEFER=` 和 `WARN=`；交给的 story 已经收口的，build-sync 导入成 `needs-review` | 看板和 `epic-verify/epic-<N>.md` 列着，指定一方做，或在 retro 里分诊 |
 | `integrate_hook_command` 失败（issue #45） | held（`hook`），lane 退回执行前，sprint 分支不动 | 修好命令或 lane 里的内容并 commit，重跑 `superh integrate <KEY>` |
 | `epic_verify_command` 没通过（issue #45） | 输出 `WARN=`，看板列出，结果写进 `epic-verify/epic-<N>.md` 交给 retro；不停止运行 | retro 的发现里处理 |
 | 子模块指针冲突（issue #36） | 配了 `submodules` 的自动合并，`SUBMODULE_MERGED=`；子模块里真有代码冲突时 `SUBMODULE_CONFLICT=`，交给子 agent；`submodule_check_command` 失败时 held（`submodule`） | 修好指针或清单并 commit，重跑 `superh integrate <KEY>` |

@@ -387,9 +387,14 @@ if [ "${#MISSING_PLANNING[@]}" -gt 0 ]; then
         done
     fi
     echo "" >&2
+    if [ -f "$ROOT/_bmad/method/scripts/tickets.py" ]; then
+        echo "⚠️ 这个项目装的是 BMad 7.x，它的规划文档和排期换了位置和格式，上面的检查只认 6.x。" >&2
+        echo "   跑 bash .claude/harness/scripts/check_bmad_runtime.sh 看处理办法。" >&2
+        echo "" >&2
+    fi
     echo "💡 首次使用 BMad（项目根没 _bmad/ 目录）先装：" >&2
-    echo "    npx bmad-method install                         # 交互式（推荐，全选 5 模块）" >&2
-    echo "    或 npx bmad-method install --modules core,bmm,bmb,cis,tea --tools claude-code --yes" >&2
+    echo "    npx bmad-method@6 install                       # 交互式（推荐，全选 5 模块）；不带 @6 会装到 7.x" >&2
+    echo "    或 npx bmad-method@6 install --modules core,bmm,bmb,cis,tea --tools claude-code --yes" >&2
     echo "    （installer 自动建 _bmad/ 配置 + 写 .claude/skills/bmad-*/，无需额外 init）" >&2
     echo "" >&2
     echo "📝 BMad 命令名说明：/bmad-<name> 对应 .claude/skills/bmad-<name>/（BMad 6.11+）。" >&2

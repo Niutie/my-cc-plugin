@@ -102,7 +102,7 @@ trouble、conflict、held 是需要你处理的状态，`/super-harness:board` �
 
 所有跑法都需要：
 
-- BMad Method ≥ 6.11（实测 6.12.4），至少装 Core + BMM；集成选 Claude Code，输出目录保持默认的 `_bmad-output`。安装：`npx bmad-method install`。
+- BMad Method 6.11 以上的 6.x（实测 6.12.4），至少装 Core + BMM；集成选 Claude Code，输出目录保持默认的 `_bmad-output`。安装：`npx bmad-method@6 install`，要带 `@6`，npm 上的 latest 已经是 7.x。7.x 换了排期文件、build 产物和 retro 的格式，目前还不支持，启动检查会停下（issue #64）。
 - [uv](https://docs.astral.sh/uv/)：BMad 6.12 通过 `uv run _bmad/scripts/render_skill.py` 启动每个 skill，没有 uv 时 `bmad-build-auto` 直接 HALT。安装：`curl -LsSf https://astral.sh/uv/install.sh | sh`。
 - 项目用 BMad sprint-planning 生成了 `sprint-status.yaml`。
 
@@ -339,6 +339,7 @@ bash plugins/super-harness/scripts/run_all_tests.sh
 
 | 版本 | 日期 | 要点 |
 |---|---|---|
+| 0.5.7 | 2026-12-29 | 处理 #48～#63，和 #64 的前两条。合流：rebase 过的 lane 基线改对（#48），ff 之后的记录出错不再挂起、合流记录能看到账本合并、上下文变化和冲突（#52），launch 和 integrate 脱离调用它的 Bash、合流验证失败可以用 `resume` 交回 worker 修（#61），子模块能快进到本机仓库（#55）。codex：大 diff 直接在后台跑、种子提交可以不送审（#56），纯文档 story 审文档内容（#60），内容过滤拒答单独处理（#61），补位 reviewer 拿完整 diff 并要求实跑（#62），用完关 broker（#54），发版 story 之前先补跑、补跑的修复再审一遍（#63）。账本：互相推给对方的延后项会报出来（#49），已修掉的按 `resolved_by` 导入（#58），§1 总账自动重算、lint 会查（#51），桶阈值可配（#59），同一天重跑的 retro 取最后入库的（#50），build-sync 拦下没收口的 spec（#63）。BMad 7.x 目前不支持，启动检查会停下（#64）。详见 changelog。 |
 | 0.5.6 | 2026-11-25 | #39：`retro_gate: block` 每次派发前都检查，兑现前开的 lane 用 `superh.py regate` 接回来。#40、#41：子模块本机路径 url 不再报 file 传输被拒，lane 从主 worktree 的子模块仓库取提交，`sequences` 能进子模块，`submodules` 可配 `push`、`branch_prefix`，`submodule-branches` 看 remote，run-inline 用 `submodule-advance` 前移主线。#42：子 agent 的完成信号改成结束标记 `SUPERH_RESULT:` 加产物核对。#43：全量测试和镜像构建一次只跑一套，`flaky` 记下同时在跑的命令。#44：codex 超时区分 stalled、保留中间结果、先后台重试一次；跳过后 follow-up 必做并加补位 reviewer，retro 前有 `codex_skip_gate`，catchup 可 `--split`。#45：`verify_when`、`--verify incomplete`、`epic_verify_command`，rebase 改写的提交有记录，`integrate_hook_command`；`build-sync --commit --tag`，postmerge 认出打早的 done tag；限流单独记成 `rate_limited`。#46：内部 review 要读被调用方的实现，判 false 要引用代码行，codex 严重度不许调低。#47：中文路径不再被 git 转义。 |
 | 0.5.5 | 2026-11-16 | #33：`story_dependencies` 里折成多行的流式列表不再丢项，认不出的行直接报错；BMad retro 脚本折的行由 `retro-item-done`、`flatten-deps` 合回一行。合流再次冲突时按 sprint 分支有没有合入改过冲突文件的提交，决定能不能再派子 agent（最多 3 次），输出和看板写明第几次、和哪一路。#34：派发前看可用内存（`mem_min_available_gb`）；内存吃紧时被回收的 worker 记成 `reclaimed`，一次重排一路；编译令牌 `build_slots` 和 `superh.py build-slot`；B1 bad_spec 回环的补丁用 `superh.py keep-patch` 存到 `.git/super-harness/lanes/`。#35：几路共用的递增编号合流时自动顺延（`sequences`）。#36：子模块指针冲突自动合并，ff 之后 `git submodule update`，cleanup 清子模块里的 lane 分支；手工 rebase 过的 lane 按新起点做 ledger 检查。#37：按负载抖动处理的测试用 `superh.py flaky` 留下依据，两路以上看板提示。#38：`/super-harness:run --epic 1-3` 限定范围。详见 changelog。 |
 | 0.5.4 | 2026-11-14 | #31：派发和合流前看磁盘余量（`disk_min_free_gb`、`disk_check_paths`、`disk_cleanup_command`）；磁盘写满单独记成 `disk_full`，余量回来后自动重试，合流验证里的 ENOSPC 不再记成 `hold_kind=verify`；launch / retry 给 spec 留备份，截断的 spec 自动恢复；superh 写文件全部先写临时文件再 rename。retro-fulfill 认 chore spec 的 `cross_story_artifacts:`。#32：init 认 BMad 6.12 的运行目录布局（`prds/prd-<项目>-<日期>/prd.md`、`architecture/<运行目录>/ARCHITECTURE-SPINE.md`、`briefs/<运行目录>/brief.md`），helper JSON 给出实际命中的路径。详见 changelog。 |
