@@ -1,6 +1,6 @@
 # 合流冲突处理：story `{{KEY}}`
 
-super-harness 正在把 story `{{KEY}}` 的分支 rebase 到 sprint 分支最新提交上，遇到了代码冲突。账本类文件（`sprint-status.yaml`、`deferred-work.md`、`epic-N-context.md`）脚本已经自动处理过，剩下的需要你解决。
+super-harness 正在把 story `{{KEY}}` 的分支 rebase 到 sprint 分支最新提交上，遇到了代码冲突。账本类文件（`sprint-status.yaml`、`harness-ledger.yaml`、`deferred-work.md`、`epic-N-context.md`，BMad 7.x 的 ticket 备注）脚本已经自动处理过，剩下的需要你解决。
 
 | 项 | 值 |
 |---|---|
@@ -8,7 +8,7 @@ super-harness 正在把 story `{{KEY}}` 的分支 rebase 到 sprint 分支最新
 | 冲突文件 | {{CONFLICT_FILES}} |
 | 这一路第几次合流冲突 | {{CONFLICT_ATTEMPT}} |
 | 和哪几路冲突（上次冲突之后新合入、改过这些文件的） | {{CONFLICT_WITH}} |
-| 本 story spec | `{{SPEC}}`（可能为空，用 `ls _bmad-output/implementation-artifacts/spec-*` 找） |
+| 本 story spec | `{{SPEC}}`（可能为空，在 lane worktree 里用 `python3 .claude/harness/scripts/harness-state.py {{KEY}} --story-md` 找；ticket 树正冲突时读不出来，先解掉那几个文件） |
 
 你的 Bash 工作目录不是 lane worktree。每条命令都写成 `cd {{WORKTREE}} && ...`，或者用 `git -C {{WORKTREE}}`。不要改主 worktree 里的任何文件。
 

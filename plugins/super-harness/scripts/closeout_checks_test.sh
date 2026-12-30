@@ -14,7 +14,8 @@
 #   C2 build-verify reports TASKS_UNCHECKED
 #   B1 --codex-base: a marker base older than the start tag → start tag + WARN (issue #48)
 #   G1 --codex-skipped --before: GATE_STORY by codex_gate_stories globs (issue #63)
-#   M1 check_bmad_runtime: 7.x (with a stale 6.x manifest), no version at all, 6.x (issue #64)
+#   M1 check_bmad_runtime: 7.x wins over a stale 6.x manifest and stops when its ticket tree can't be
+#      read, no version at all, 6.x (issue #64; a working 7.x project is in bmad7_test.sh)
 #
 # 退出码 = 失败用例数。
 
@@ -227,7 +228,7 @@ rt() { PATH="$root/bin:$PATH" HOME="$root" bash "$SCRIPT_DIR/check_bmad_runtime.
 o7="$(rt)"; r7=$?
 rm -r "$root/_bmad/method"; o6="$(rt)"; r6=$?
 rm "$root/_bmad/_config/manifest.yaml"; o0="$(rt)"; r0=$?
-if [ "$r7 $r6 $r0" = "1 0 1" ] && printf '%s\n' "$o7" | grep -qx 'BMAD_MAJOR=7' && printf '%s\n' "$o7" | grep -q '^REMEDIATION=.*bmad-method@6 install' \
+if [ "$r7 $r6 $r0" = "1 0 1" ] && printf '%s\n' "$o7" | grep -qx 'BMAD_MAJOR=7' && printf '%s\n' "$o7" | grep -qx 'TICKETS=fail' \
    && printf '%s\n' "$o6" | grep -qx 'BMAD_MAJOR=6' && printf '%s\n' "$o0" | grep -qx 'BMAD_MAJOR=unknown'; then
     pass M1
 else

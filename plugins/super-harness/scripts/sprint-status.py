@@ -38,6 +38,16 @@
     python3 .claude/harness/scripts/sprint-status.py epic-retro-status <epic_num>
         → 输出 epic-N-retrospective 当前状态（找不到则退出码 1）。
 
+    python3 .claude/harness/scripts/sprint-status.py epic-ref <epic_num>
+        → EPIC_REF=（传给 bmad-retrospective 的参数）和 RETRO_FILE=（它写的文档）
+
+    python3 .claude/harness/scripts/sprint-status.py import-v6 <归档的 sprint-status.yaml>
+        → 6.x 项目经 /bmad migrate 升到 7.x 之后跑一次：把 retro_action_items 和 ticket
+          的 after 里没有的依赖接进 harness-ledger.yaml（issue #64）
+
+    BMad 7.x：以上命令的 story 和状态来自 ticket 树，set 走 `tickets.py mark`；
+    retro_action_items 等在 harness-ledger.yaml。
+
     python3 .claude/harness/scripts/sprint-status.py find-by-status <state>
         → 输出文件中最后一条匹配 <state>（按 yaml 出现顺序，即"最近推进"
           到该状态的 story）的 story key；找不到时退出码 1。
@@ -130,6 +140,7 @@ try:
 except ImportError:  # pragma: no cover — older deployed harness_config
     def get_parked_statuses():
         return ()
+import harness_bmad  # noqa: E402
 import harness_spec  # noqa: E402
 from harness_spec import (  # noqa: E402
     ACTIVE_STORY_STATUSES,
@@ -138,7 +149,11 @@ from harness_spec import (  # noqa: E402
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# BMad 7.x (issue #64): the harness's own ledger (retro_action_items, extra
+# dependencies). Stories and statuses are read from the ticket tree through
+# harness_bmad.sprint_text, and written with `tickets.py mark`.
 SPRINT_FILE = get_sprint_status_path()
+BMAD7 = harness_bmad.is_v7(PROJECT_ROOT)
 
 # Tolerates trailing inline comments (`  story-key: status  # explanation`) per
 # YAML spec; harness-changelog 2026-05-03 (post-epic-2 retro) — without this
@@ -165,9 +180,9 @@ def _iter_dev_status(include_epic_keys: bool = False) -> list[tuple[int, str, st
     兼容单行与多行块两种布局（issue #4）。line_index 指向**承载 status 值的那一行**：
     单行 entry = key 行；多行块 = nested `status:` 行 —— 使 cmd_set 能就地改写正确的行。
     """
-    if not SPRINT_FILE.exists():
+    if not BMAD7 and not SPRINT_FILE.exists():
         sys.exit(f"missing {SPRINT_FILE} — 请先运行 /bmad-sprint-planning")
-    lines = SPRINT_FILE.read_text(encoding="utf-8").splitlines()
+    lines = harness_bmad.sprint_text(SPRINT_FILE).splitlines()
     out: list[tuple[int, str, str]] = []
     in_block = False
     base_indent: int | None = None
@@ -430,6 +445,9 @@ def cmd_retro_item_done(epic: str, code: str) -> int:
 
 
 def cmd_action_sync(fix: bool) -> int:
+    if BMAD7 and not SPRINT_FILE.exists():
+        print("MISMATCH_COUNT=0")       # no retro yet, and 7.x has no native action_items
+        return 0
     if not SPRINT_FILE.exists():
         sys.exit(f"missing {SPRINT_FILE}")
     lines = SPRINT_FILE.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -492,6 +510,8 @@ def _unmet_deps() -> dict[str, list[str]]:
         stories, _ = sh.parse_sprint(SPRINT_FILE)
         cfg_path = PROJECT_ROOT / ".claude" / "harness" / "parallel.yaml"
         overrides = sh.load_config(cfg_path).get("deps_overrides") or {} if cfg_path.exists() else {}
+    except harness_bmad.BmadError:
+        raise       # an unreadable ticket tree must not read as "no dependencies"
     except (Exception, SystemExit):
         return {}
     status = {st["key"]: st["status"] for st in stories}
@@ -500,11 +520,12 @@ def _unmet_deps() -> dict[str, list[str]]:
         if st["status"] != "backlog":
             continue
         deps = overrides.get(st["key"], st["deps"])
-        if deps is None:
+        gates = list(st.get("gates") or [])     # 7.x: not refined, hitl, unknown, …
+        if deps is None and not gates:
             continue
         if isinstance(deps, str):
             deps = [deps]
-        unmet = []
+        unmet, deps = gates, deps or []
         for d in deps:
             d = str(d)
             if d.startswith("ext-"):
@@ -557,7 +578,21 @@ def cmd_status(key: str) -> int:
     return 1
 
 
+def _set_v7(key: str, new_status: str) -> int:
+    if key.startswith("epic-"):
+        sys.exit(f"BMad 7.x 的 epic 状态由 Sofia（bmad-agent-po）关，retro 是否做过看 epic 目录里有没有 retrospective 文件，"
+                 f"harness 不写 {key}")
+    to = {"done": "done", "wont-do": "dropped", "cancelled": "dropped", "in-progress": "in-progress",
+          "review": "in-review", "ready-for-dev": "ready-for-dev"}.get(new_status)
+    if to is None:
+        sys.exit(f"BMad 7.x 的 ticket 没有对应 {new_status} 的状态")
+    harness_bmad.mark(PROJECT_ROOT, key, to)
+    return 0
+
+
 def cmd_set(key: str, new_status: str) -> int:
+    if BMAD7:
+        return _set_v7(key, new_status)
     # include_epic_keys=True 因为 playbook 阶段 ⑥ 要 set epic-N-retrospective
     items = _iter_dev_status(include_epic_keys=True)
     target_lines = [i for i, k, _ in items if k == key]
@@ -654,6 +689,75 @@ def cmd_epic_all_done(epic_num: str) -> int:
     return 1
 
 
+def cmd_epic_ref(epic_num: str) -> int:
+    """What bmad-retrospective is called with, and the document it writes."""
+    if not BMAD7:
+        print(f"EPIC_REF={epic_num}")
+        print(f"RETRO_FILE={get_artifacts_root().relative_to(PROJECT_ROOT)}/epic-{epic_num}-retro-<日期>.md")
+        return 0
+    e = harness_bmad.board(PROJECT_ROOT)["epics"].get(int(epic_num)) if epic_num.isdigit() else None
+    if not e:
+        sys.exit(f"ticket 树里没有编号 {epic_num} 的 epic")
+    print(f"EPIC_REF={e['slug']}")
+    print(f"RETRO_FILE={harness_bmad.retro_path(PROJECT_ROOT, epic_num)}")
+    return 0
+
+
+def cmd_import_v6(old: str) -> int:
+    """After `/bmad migrate` (6.x → 7.x): the migration keeps stories and statuses but
+    drops what the harness had added to sprint-status.yaml. Carry it into
+    harness-ledger.yaml: retro_action_items as they are, and the story_dependencies
+    of unfinished stories that the ticket's `after` does not have (issue #64)."""
+    if not BMAD7:
+        sys.exit("这个项目不是 BMad 7.x，用不到 import-v6")
+    if SPRINT_FILE.exists():
+        sys.exit(f"{SPRINT_FILE.relative_to(PROJECT_ROOT)} 已经存在，没有覆盖；要重新导入先把它移走")
+    text = Path(old).read_text(encoding="utf-8")
+    board = harness_bmad.board(PROJECT_ROOT)
+    by_id = {"-".join(s["key"].split("-")[:2]): s for s in board["stories"]}
+
+    def pre(token):
+        m = re.match(r"^(\d+)[.-](\d+[a-z]?)(?:-|$)", str(token))
+        return f"{m.group(1)}-{m.group(2)}" if m else None
+
+    deps, unknown = {}, []
+    for key, toks in harness_spec.parse_story_dependencies(text).items():
+        s = by_id.get(pre(key) or "")
+        if s is None:
+            unknown.append(key)
+            continue
+        if s["status"] in TERMINAL_STORY_STATUSES:
+            continue
+        miss = []
+        for t in toks:
+            short = pre(t)
+            if short and short not in by_id:
+                unknown.append(f"{key} 的前置 {t}")
+            elif (short or t) not in s["deps"] and f"epic-{(short or '').split('-')[0]}" not in s["deps"]:
+                miss.append(short or t)
+        if miss:
+            deps[s["key"]] = miss
+    m = re.search(r"(?m)^retro_action_items:.*\n(?:(?:[ \t]+.*|[ \t]*#.*|[ \t]*)\n?)*", text)
+    harness_bmad.ensure_ledger(SPRINT_FILE)
+    body = SPRINT_FILE.read_text(encoding="utf-8")
+    if deps:
+        body += "\nstory_dependencies:\n" + "".join(f"  {k}: [{', '.join(v)}]\n" for k, v in deps.items())
+    if m:
+        body += "\n" + m.group(0).rstrip() + "\n"
+    _atomic_write(SPRINT_FILE, body)
+    print(f"LEDGER={SPRINT_FILE.relative_to(PROJECT_ROOT)}")
+    for k, v in deps.items():
+        print(f"DEPS_KEPT={k} [{', '.join(v)}]")
+    for u in unknown:
+        print(f"UNKNOWN={u}（ticket 树里没有对应的编号，没有导入）")
+    print(f"RETRO_ITEMS={len(_retro_items(body.splitlines(keepends=True)))}")
+    moved = board["container"] / "deferred-work.md" if board["container"] else None
+    if moved and moved.is_file() and not (get_artifacts_root() / "deferred-work.md").exists():
+        print(f"HINT=迁移把 deferred-work.md 挪到了 {moved.relative_to(PROJECT_ROOT)}，harness 只认 "
+              f"{get_artifacts_root().relative_to(PROJECT_ROOT)}/deferred-work.md，用 git mv 挪回去")
+    return 0
+
+
 def cmd_epic_retro_status(epic_num: str) -> int:
     target = f"epic-{epic_num}-retrospective"
     for _, k, s in _iter_dev_status(include_epic_keys=True):
@@ -665,6 +769,9 @@ def cmd_epic_retro_status(epic_num: str) -> int:
 
 def cmd_migrate_retro_items(check_only: bool) -> int:
     import harness_spec  # sourceable lib next to this script
+    if BMAD7 and not SPRINT_FILE.exists():
+        print(0)
+        return 0
     if not SPRINT_FILE.exists():
         sys.exit(f"missing {SPRINT_FILE}")
     text = SPRINT_FILE.read_text(encoding="utf-8")
@@ -785,6 +892,9 @@ def flatten_dev_status_text(text: str) -> tuple[str, int, list[str]]:
 
 
 def cmd_flatten_deps(check_only: bool) -> int:
+    if BMAD7 and not SPRINT_FILE.exists():
+        print(0)
+        return 0
     if not SPRINT_FILE.exists():
         sys.exit(f"missing {SPRINT_FILE}")
     text = SPRINT_FILE.read_text(encoding="utf-8")
@@ -885,6 +995,10 @@ def main(argv: list[str]) -> int:
         return cmd_epic_of(argv[2])
     if cmd == "epic-all-done" and len(argv) == 3:
         return cmd_epic_all_done(argv[2])
+    if cmd == "epic-ref" and len(argv) == 3:
+        return cmd_epic_ref(argv[2])
+    if cmd == "import-v6" and len(argv) == 3:
+        return cmd_import_v6(argv[2])
     if cmd == "epic-retro-status" and len(argv) == 3:
         return cmd_epic_retro_status(argv[2])
     if cmd == "find-by-status" and len(argv) == 3:
@@ -915,4 +1029,7 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    try:
+        raise SystemExit(main(sys.argv))
+    except harness_bmad.BmadError as e:
+        sys.exit(f"REASON=读不了 ticket 树：{e}")

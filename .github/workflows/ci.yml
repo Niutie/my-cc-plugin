@@ -32,7 +32,21 @@ jobs:
       # Includes superh_test.sh (dispatcher, fake claude worker). harness-zh is
       # frozen at 0.2.1 after the merge into super-harness 0.2.0 and no longer
       # gated here.
+      # bmad7_test.sh runs against the real BMad 7.3.0 scripts (issue #64)
+      - name: Install uv
+        run: pip install uv
+
+      - name: Check out BMAD-METHOD v7.3.0
+        uses: actions/checkout@v4
+        with:
+          repository: bmad-code-org/BMAD-METHOD
+          ref: v7.3.0
+          path: .bmad7-src
+
       - name: Run plugin self-test suite (source-tree only)
+        env:
+          BMAD7_SRC: ${{ github.workspace }}/.bmad7-src
+          BMAD7_REQUIRED: '1'
         run: bash plugins/super-harness/scripts/run_all_tests.sh
 
   bootstrap-tests:

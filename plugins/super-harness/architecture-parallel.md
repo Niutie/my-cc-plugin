@@ -23,6 +23,8 @@
 | 人可以直接在 Executor Session 里接着做 | `cd <worktree> && claude --resume <session>` |
 | 重启后从存储恢复，进程丢失的 Assignment 带恢复说明重启 | 状态落在 `.git/super-harness/`；进程丢失的 lane 自动 retry 一次，worker 按 harness-state 续作 |
 
+本文件写的 sprint-status，在 BMad 7.x 项目里指 ticket 树加 `harness-ledger.yaml`，由 `scripts/harness_bmad.py` 换算成同样的布局（issue #64）。
+
 没有照搬的部分：Source、Eval、Mandate、Subscription 这套事件和授权模型。super-harness 的工作来源只有 sprint-status.yaml，授权就是用户执行了 `/super-harness:run`。
 
 ## 2. 三个角色
@@ -187,6 +189,7 @@ rebase 会改写提交，lane 里已经打好的 `built`、`followup-start`、`f
 
 | 文件（仅限 artifacts 目录下一层） | 处理 | 理由 |
 |---|---|---|
+| `tickets.toml`、story 文件（BMad 7.x） | 本路只加了 `tickets.py note` 的备注时，取 sprint 分支版本，再用同一条命令补回备注；有别的改动时按代码冲突处理 | build 可以给同 epic 还没开工的 ticket 留备注，两路都留就会冲突 |
 | `sprint-status.yaml` | 取 sprint 分支版本 | 本 story 的状态由紧接着的 build-sync 写成 done；sprint 分支上别的 story 的 done 不能丢 |
 | `epic-<N>-context.md` | 取 sprint 分支版本 | bmad-build 编译出的缓存，下次 build 会重新生成 |
 | `deferred-work.md` | 按 FU 三方合并 | 追加型账本，两边新增的条目都要留，历史行要留在原来的 FU 下面 |

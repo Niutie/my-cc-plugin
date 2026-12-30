@@ -18,7 +18,12 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness_bmad  # noqa: E402  (BMad 6.x / 7.x differences — issue #64)
+from harness_bmad import is_build_record, is_built  # noqa: E402,F401  (re-exported for callers)
 
 try:  # optional — harness scripts must run without it
     import yaml as _yaml  # type: ignore
@@ -32,7 +37,8 @@ except Exception:  # pragma: no cover
 
 
 # bmad-build-auto spec-template.md frontmatter `status` vocabulary.
-SPEC_STATUSES = ("draft", "ready-for-dev", "in-progress", "in-review", "done", "blocked")
+# BMad 7 adds `built` (finished; `done` is left to the orchestrator) and `dropped`.
+SPEC_STATUSES = ("draft", "ready-for-dev", "in-progress", "in-review", "built", "done", "blocked", "dropped")
 
 # sprint-status.yaml story statuses.
 # BMad template vocabulary for a story still on its way to `done`.
@@ -292,9 +298,27 @@ def resolve_story_md(key: str, artifacts_dir: str) -> str | None:
 
 def story_md_path(key: str, artifacts_dir: str) -> str:
     """Repo-relative path of the story file. When nothing exists yet, returns the
-    path the build pipeline will create (`spec-<key>.md`)."""
+    path the build pipeline will create (6.x `spec-<key>.md`; 7.x what
+    `tickets.py find` answers)."""
+    root = harness_bmad.root_of(artifacts_dir or ".")
+    if harness_bmad.is_v7(root):
+        rel = harness_bmad.record_path(root, key)
+        if rel:
+            return rel
     name = resolve_story_md(key, artifacts_dir) or f"spec-{key}.md"
     return f"{artifacts_dir}{name}"
+
+
+def find_story_md(key: str, root, artifacts_rel: str) -> str | None:
+    """Repo-relative path of the existing story file of `key` in the working tree
+    `root`, or None."""
+    root = Path(root)
+    if harness_bmad.is_v7(root):
+        rel = harness_bmad.record_path(root, key)
+        return rel if rel and (root / rel).is_file() else None
+    art = artifacts_rel.rstrip("/")
+    name = resolve_story_md(key, str(root / art))
+    return f"{art}/{name}" if name else None
 
 
 def is_story_owned_artifact(fname: str, key: str) -> bool:
@@ -319,9 +343,12 @@ def is_story_owned_artifact(fname: str, key: str) -> bool:
 def read_frontmatter_text(path: str) -> str | None:
     try:
         with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
+            return _frontmatter_block(f.read())
     except OSError:
         return None
+
+
+def _frontmatter_block(text: str) -> str | None:
     if not text.startswith("---"):
         return None
     lines = text.splitlines()
@@ -335,7 +362,15 @@ def read_frontmatter_text(path: str) -> str | None:
 
 def parse_frontmatter(path: str) -> dict:
     """Parse YAML frontmatter → dict ({} when absent / unparsable)."""
-    fm = read_frontmatter_text(path)
+    return _parse_fm(read_frontmatter_text(path))
+
+
+def frontmatter_of(text: str) -> dict:
+    """Same, for a file already read (a git blob)."""
+    return _parse_fm(_frontmatter_block(text))
+
+
+def _parse_fm(fm: str | None) -> dict:
     if fm is None:
         return {}
     if _yaml is not None:
@@ -741,7 +776,13 @@ def codex_layer_skipped(path: str) -> bool:
 def build_auto_result_files(artifacts_dir: str) -> list[str]:
     """`bmad-build-auto-result-*.md` files — what build-auto writes when it
     HALTs before a spec path is known (dirty tree, branch mismatch, unclear
-    intent, missing continuity decision, uv failure…)."""
+    intent, missing continuity decision, uv failure…). 7.x writes them into the
+    initiative's folder or the output folder, not into artifacts_dir."""
+    root = harness_bmad.root_of(artifacts_dir or ".")
+    if harness_bmad.is_v7(root):
+        found = {p.resolve().relative_to(root.resolve()).as_posix()
+                 for d7 in harness_bmad.output_dirs(root) for p in d7.glob("bmad-build-auto-result-*.md")}
+        return sorted(found)
     d = artifacts_dir.rstrip("/") or "."
     try:
         return sorted(f"{artifacts_dir}{f}" for f in os.listdir(d)
@@ -754,38 +795,80 @@ def build_auto_result_files(artifacts_dir: str) -> list[str]:
 # BMad customization probes
 # ---------------------------------------------------------------------------
 
+def _custom_build_auto(repo_root) -> list:
+    """[(file, raw text, parsed table or None)] of `_bmad/custom/bmad-build-auto[.user].toml`."""
+    out = []
+    for name in ("bmad-build-auto.toml", "bmad-build-auto.user.toml"):
+        p = Path(repo_root) / "_bmad" / "custom" / name
+        if not p.is_file():
+            continue
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        data = None
+        if _tomllib is not None:
+            try:
+                data = _tomllib.loads(raw)
+            except Exception:
+                data = None
+        out.append((p, raw, data))
+    return out
+
+
 def build_auto_codex_layer_ids(repo_root: str | Path) -> list[str]:
     """Review-layer ids mentioning codex in `_bmad/custom/bmad-build-auto[.user].toml`.
 
     Non-empty means codex already runs INSIDE bmad-build-auto's review step,
     so the harness must not run its own external codex stage on top (that
-    would bill codex twice per story)."""
-    root = Path(repo_root)
+    would bill codex twice per story).
+
+    6.x mounts it in `review_layers`. 7.x has two sets and runs only one; the harness
+    always asks for `thorough` (pipeline.md §0.7), so only `thorough_lenses` counts: a
+    codex lens in `quick_lenses` never runs and B2 still has to."""
+    table = "thorough_lenses" if harness_bmad.is_v7(repo_root) else "review_layers"
     ids: list[str] = []
-    for name in ("bmad-build-auto.toml", "bmad-build-auto.user.toml"):
-        p = root / "_bmad" / "custom" / name
-        if not p.is_file():
-            continue
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        layers = None
-        if _tomllib is not None:
-            try:
-                data = _tomllib.loads(raw)
-                layers = (data.get("workflow") or {}).get("review_layers") or []
-            except Exception:
-                layers = None
-        if layers is not None:
-            for layer in layers:
+    for _p, raw, data in _custom_build_auto(repo_root):
+        if data is not None:
+            for layer in (data.get("workflow") or {}).get(table) or []:
                 if not isinstance(layer, dict):
                     continue
                 lid = str(layer.get("id", ""))
                 instr = str(layer.get("instruction", ""))
                 if "codex" in lid.lower() and instr.strip():
                     ids.append(lid)
-        else:
-            for m in re.finditer(r'(?m)^\s*id\s*=\s*"([^"]*codex[^"]*)"', raw, re.IGNORECASE):
+            continue
+        cur = None      # no tomllib: which [[table]] each `id =` line belongs to
+        for ln in raw.splitlines():
+            m = re.match(r"^\s*\[\[?\s*([\w.\-]+)\s*\]\]?", ln)
+            if m:
+                cur = m.group(1)
+            m = re.match(r'^\s*id\s*=\s*"([^"]*codex[^"]*)"', ln, re.IGNORECASE)
+            if m and (table == "review_layers" or cur == f"workflow.{table}"):
                 ids.append(m.group(1))
     return ids
+
+
+def stale_build_auto_keys(repo_root: str | Path) -> list[str]:
+    """7.x: `<file>: <key>` for every `[workflow]` key a custom file sets and the skill
+    does not declare. render_skill.py halts on those, so B1 would not start. The usual
+    one is `review_layers`, now `quick_lenses` / `thorough_lenses`."""
+    if not harness_bmad.is_v7(repo_root):
+        return []
+    root = Path(repo_root)
+    declared = None
+    f = root / ".claude" / "skills" / "bmad-build-auto" / "customize.toml"
+    if _tomllib is not None and f.is_file():
+        try:
+            declared = set((_tomllib.loads(f.read_text(encoding="utf-8")).get("workflow") or {}))
+        except Exception:
+            declared = None
+    out = []
+    for p, raw, data in _custom_build_auto(root):
+        if data is not None:
+            keys = set(data.get("workflow") or {})
+        else:
+            keys = {"review_layers"} if re.search(r"(?m)^\s*\[\[workflow\.review_layers\]\]", raw) else set()
+        bad = keys - declared if declared is not None else keys & {"review_layers"}
+        out += [f"{p.relative_to(root).as_posix()}: {k}" for k in sorted(bad)]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1121,6 +1204,11 @@ def latest_retro_md(epic, artifacts_dir: str) -> tuple[str | None, list[str]]:
     picked the older one. Within one day the document committed last is the newest;
     one not committed yet is newer than any committed one."""
     import subprocess
+    root = harness_bmad.root_of(artifacts_dir or ".")
+    if harness_bmad.is_v7(root):
+        # one document per epic, in the epic's own folder
+        rel = harness_bmad.retro_path(root, epic)
+        return (rel, []) if rel and (root / rel).is_file() else (None, [])
     d = Path(artifacts_dir or ".")
     rows = []
     for p in d.glob(f"epic-{epic}-retro-*.md"):

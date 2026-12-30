@@ -184,6 +184,46 @@ B2 fix 续作时 prompt 头部拼 `python3 .claude/harness/scripts/harness-state
 
 **自动剔除（不 halt）**：仓库根的 Go 构建二进制（`AUTO_FIXED=binary-blob`）、子 agent 多产的 `<KEY>.bmad-code-review.md` 等额外 .md（`AUTO_FIXED=unexpected-md`）、`<KEY>.maven-skipped.json` 等过程 marker（`AUTO_FIXED=process-marker`）。只作用于 harness 自己 commit 的阶段。
 
+## 0.7 BMad 7.x 的项目怎么读本手册（issue #64）
+
+`check_bmad_runtime.sh` 输出 `BMAD_MAJOR=7` 时适用，6.x 的项目跳过本节。本手册的流程、tag、commit 协议、halt 规则两个版本共用，不同的只有下面这些。脚本自己认版本，命令不用换。
+
+| 手册里写的 | 7.x 里是什么 |
+|---|---|
+| `sprint-status.yaml` 里的 story、状态、依赖 | ticket 树。`sprint-status.py` 的各个子命令照用，它通过 `tickets.py` 读写 |
+| `sprint-status.yaml` 的 `retro_action_items` | `_bmad-output/implementation-artifacts/harness-ledger.yaml`，写法相同。额外的依赖和 `ext-` 外部条件也写在这个文件的 `story_dependencies` 里 |
+| story key `<N>-<M>-<slug>` | N 是 epic 编号，M 是 ticket 编号，和 `tickets.py` 的 ref `N.M` 对应。`harness-state.py $KEY` 的 `ticket_ref` 给出 ref |
+| spec 文件 `spec-<KEY>.md` | build 产物，在 epic 的 `tickets/` 目录里，路径一律用 `harness-state.py $KEY --story-md` 取 |
+| spec 是 `done` | `status: built`。`done` 由 B4 的 `build-sync` 标，调度模式下也就是合流之后 |
+| `bad_spec`、`Spec Change Log` | `bad_plan`、`Plan Change Log` |
+| `epic-<N>-retro-<日期>.md` | epic 目录里的 `epic-<slug>-retrospective.md`，每个 epic 一份 |
+| stage 6 把 epic 和 retro 标 done | 不标。有 retrospective 文件就算 retro 做过了；epic 由用户让 Sofia（`/bmad-agent-po`）关，回报里提醒一句 |
+| planning artifacts、epics 文件 | initiative 文件、epic 文件和它们的 companions |
+
+**不派发的 story**：没细化（`refine`）、要人参与（`hitl`）、有没回答的 `unknown`、带没满足的 checkpoint、前置被 dropped 的 ticket，`next` 会跳过，stderr 的 `waiting=` 和看板写明原因。用户指定 `--story <key>` 时先看 `harness-state.py` 的 `ticket_gates`，不为空就 halt，把原因告诉用户。
+
+**前置 story 要到 `done` 才放行后面的**。`tickets.py next` 在前置 `built` 时就放行，那时代码可能还没合流，所以选 story 只用 `sprint-status.py next` 或 tick，不用 `tickets.py next`。
+
+**B1 的 intent**，首次和续跑用同一段（7.x 按产物的 status 自己决定从哪一步接）：
+
+> ## Build intent
+>
+> 实现 ticket `<ticket_ref>`。review: thorough。
+>
+> <分支那一句、Deferred-work 段、已确认的答复、前置 retro 段照 §1 B1 首次 intent 的写法接在这里>
+
+**B3 的 intent**，后面照样接 §1 B3 的各段：
+
+> ## Build intent
+>
+> 对 ticket `<ticket_ref>` 做一轮 follow-up review。它的产物 `<spec 路径>` 已经是 `built`，bmad-build-auto 会直接进入新一轮 review，审查 baseline 以来的全部改动，包括 codex 修复。review: thorough。
+
+`review: thorough` 不能省：7.x 默认是 `quick`，只跑一个 lens。build-verify 输出 `REVIEW=`，不是 thorough 时带 `WARN=`。`TICKET_NOTE=` 是信息行，bmad-build-auto 给后面的 ticket 留了一句备注，允许。
+
+**codex 挂在哪里**：只有挂在 `thorough_lenses` 才算内置（`CODEX_IN_BUILD=` 有值，B2 跳过）。挂在 `quick_lenses` 的那一层不会跑，B2 照常跑外部 codex。
+
+**⑥ 的 retro prompt**：第一句改成「用 Skill 工具调用 `bmad-retrospective`，参数 `-H <EPIC_REF>`」，`EPIC_REF=` 取自 `sprint-status.py epic-ref $EPIC`；格式契约改成「先 Read `.claude/harness/prompt-suffixes/bmad-retrospective-v7-suffix.md` 并全程遵守」，6.x 的五条要点不写。验收看 `RETRO_FILE=` 指的文件，存在、非空、frontmatter 有 `verdict`。`action-sync` 没有原生账可对，输出 `MISMATCH_COUNT=0`。
+
 ---
 
 ## 1. 单条 story 流水线（严格顺序）

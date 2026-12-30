@@ -102,9 +102,11 @@ trouble、conflict、held 是需要你处理的状态，`/super-harness:board` �
 
 所有跑法都需要：
 
-- BMad Method 6.11 以上的 6.x（实测 6.12.4），至少装 Core + BMM；集成选 Claude Code，输出目录保持默认的 `_bmad-output`。安装：`npx bmad-method@6 install`，要带 `@6`，npm 上的 latest 已经是 7.x。7.x 换了排期文件、build 产物和 retro 的格式，目前还不支持，启动检查会停下（issue #64）。
+- BMad Method，6.11 以上的 6.x（实测 6.12.4）或 7.x（按 7.3.0 适配，见下面「BMad 7.x」）。集成选 Claude Code，输出目录保持默认的 `_bmad-output`。
+  - 6.x：`npx bmad-method@6 install`，要带 `@6`，npm 上的 latest 已经是 7.x。至少装 Core + BMM。
+  - 7.x：`npx bmad-method install -m method -t claude-code`，再在会话里跑 `/bmad setup`。
 - [uv](https://docs.astral.sh/uv/)：BMad 6.12 通过 `uv run _bmad/scripts/render_skill.py` 启动每个 skill，没有 uv 时 `bmad-build-auto` 直接 HALT。安装：`curl -LsSf https://astral.sh/uv/install.sh | sh`。
-- 项目用 BMad sprint-planning 生成了 `sprint-status.yaml`。
+- 有排期：6.x 用 BMad sprint-planning 生成 `sprint-status.yaml`，7.x 让 Sofia（`/bmad-agent-po`）建好 ticket 树。
 
 `/super-harness:run` 另外需要：
 
@@ -114,6 +116,31 @@ trouble、conflict、held 是需要你处理的状态，`/super-harness:board` �
 可选：codex plugin（`/plugin marketplace add openai/codex-plugin-cc`，`/plugin install codex@openai-codex`），用来做跨模型的对抗式 review。项目在 `_bmad/custom/bmad-build-auto.toml` 里把 codex 挂成 review layer 时，codex 在 `bmad-build-auto` 内部跑；没挂时流水线在 build 之后单独跑一轮。codex 不可用时 story 照常往下走，留下 `<KEY>.codex-skipped.json`，之后用 `/super-harness:codex-catchup` 补跑。
 
 `/super-harness:run-inline` 和 `/super-harness:run` 启动时都会用 `scripts/check_bmad_runtime.sh` 检查 BMad、uv 和嵌套子 agent，缺了就停下并给出修复命令。
+
+### BMad 7.x
+
+启动检查按 `_bmad/method/scripts/tickets.py` 在不在判断版本，一个项目只走一条路。命令和流程两个版本相同，差别在这些地方：
+
+| | 6.x | 7.x |
+|---|---|---|
+| story、状态、依赖 | `sprint-status.yaml` | ticket 树，经 `tickets.py` 读写 |
+| story key | `3-2-digest-delivery` | 写法相同，3 是 epic 编号，2 是 ticket 编号，对应 ticket `3.2` |
+| retro 行动项 | `sprint-status.yaml` 的 `retro_action_items` | `_bmad-output/implementation-artifacts/harness-ledger.yaml`，写法相同 |
+| 额外依赖、`ext-` 外部条件 | `story_dependencies` 或 `deps_overrides` | ticket 的 `after`；`harness-ledger.yaml` 的 `story_dependencies` 和 `deps_overrides` 也认 |
+| codex 挂进 build | `review_layers` | `thorough_lenses`。留着旧键时启动检查会停下 |
+| 关 epic | retro 之后自动标 done | 由你让 Sofia 关 |
+
+没细化、要人参与（`hitl`）、有 `unknown`、带没满足的 checkpoint 的 ticket 不派发，看板上写明原因。前置 story 要合流收口、标成 `done` 之后，后面的才会派。
+
+第一版不支持：外部 tracker 存的 ticket、放在仓库外面的 ticket 树、`done_checkpoint`。前两种启动检查会停下，带 `done_checkpoint` 的 ticket 不派发。
+
+**从 6.x 迁移**：先把手上的 epic 做完，跑 `/bmad migrate`，然后跑一次
+
+```bash
+python3 .claude/harness/scripts/sprint-status.py import-v6 _bmad-output/initiative-<slug>/archive-v6/sprint-status.yaml
+```
+
+BMad 的迁移不带走 harness 加在 `sprint-status.yaml` 里的内容。这条命令把 retro 行动项，和没做完的 story 在新树里缺的依赖，写进 `harness-ledger.yaml`；`deferred-work.md` 被挪走时会提示挪回来。`_bmad/custom/bmad-build-auto.toml` 里的 `review_layers` 要自己改成 `thorough_lenses`。
 
 ## 安装
 
@@ -278,7 +305,7 @@ python3 .claude/harness/scripts/superh.py abandon <KEY> --yes  # 放弃这一路
 | `epic_barrier` | true | epic N 的 story 要等编号更小的 epic 全部完成；false = 只按依赖调度 |
 | `retro_barrier` | true | 下一个 epic 要等上一个 epic 的 retro done（`epic_barrier: true` 时才生效） |
 | `worktree_root` | `<仓库名>.worktrees`（仓库旁边） | lane worktree 放在哪 |
-| `copy_paths` / `link_paths` | `.claude/harness`、`.claude/skills`、`_bmad` | 没进 git 的基建文件怎么带进 worktree。这些路径必须被 `.gitignore` 忽略，软链要写成不带结尾斜杠的 `/node_modules`；`superh.py doctor` 可以检查 |
+| `copy_paths` / `link_paths` | `.claude/harness`、`.claude/skills`、`.agents/skills`、`_bmad`、`.claude/settings.local.json` | 没进 git 的基建文件怎么带进 worktree。这些路径必须被 `.gitignore` 忽略，软链要写成不带结尾斜杠的 `/node_modules`；`superh.py doctor` 可以检查 |
 | `prepare_command` | 空 | 开 lane 后执行的命令，例如 `pnpm install --frozen-lockfile` |
 | `verify_command` / `verify_timeout_sec` | 空 / 1800 | 合流验证命令，见下文 |
 | `verify_timeout_retries` | 1 | `verify_command` 超时后自动重跑几次，命令自己失败不重跑 |
@@ -339,6 +366,7 @@ bash plugins/super-harness/scripts/run_all_tests.sh
 
 | 版本 | 日期 | 要点 |
 |---|---|---|
+| 0.6.0 | 2026-12-29 | 支持 BMad 7.x（#64 第 3 到 12 条）：排期读 ticket 树，build 完成状态认 `built`，codex 和 review 档位按新配置，retro 和行动项换了位置，并行合流能合并 ticket 备注。6.x 的行为不变。7.x 的脚本部分在真的 7.3.0 上测过，还没有用真的 `bmad-build-auto` 跑过一条完整的 story。详见 changelog。 |
 | 0.5.7 | 2026-12-29 | 处理 #48～#63，和 #64 的前两条。合流：rebase 过的 lane 基线改对（#48），ff 之后的记录出错不再挂起、合流记录能看到账本合并、上下文变化和冲突（#52），launch 和 integrate 脱离调用它的 Bash、合流验证失败可以用 `resume` 交回 worker 修（#61），子模块能快进到本机仓库（#55）。codex：大 diff 直接在后台跑、种子提交可以不送审（#56），纯文档 story 审文档内容（#60），内容过滤拒答单独处理（#61），补位 reviewer 拿完整 diff 并要求实跑（#62），用完关 broker（#54），发版 story 之前先补跑、补跑的修复再审一遍（#63）。账本：互相推给对方的延后项会报出来（#49），已修掉的按 `resolved_by` 导入（#58），§1 总账自动重算、lint 会查（#51），桶阈值可配（#59），同一天重跑的 retro 取最后入库的（#50），build-sync 拦下没收口的 spec（#63）。BMad 7.x 目前不支持，启动检查会停下（#64）。详见 changelog。 |
 | 0.5.6 | 2026-11-25 | #39：`retro_gate: block` 每次派发前都检查，兑现前开的 lane 用 `superh.py regate` 接回来。#40、#41：子模块本机路径 url 不再报 file 传输被拒，lane 从主 worktree 的子模块仓库取提交，`sequences` 能进子模块，`submodules` 可配 `push`、`branch_prefix`，`submodule-branches` 看 remote，run-inline 用 `submodule-advance` 前移主线。#42：子 agent 的完成信号改成结束标记 `SUPERH_RESULT:` 加产物核对。#43：全量测试和镜像构建一次只跑一套，`flaky` 记下同时在跑的命令。#44：codex 超时区分 stalled、保留中间结果、先后台重试一次；跳过后 follow-up 必做并加补位 reviewer，retro 前有 `codex_skip_gate`，catchup 可 `--split`。#45：`verify_when`、`--verify incomplete`、`epic_verify_command`，rebase 改写的提交有记录，`integrate_hook_command`；`build-sync --commit --tag`，postmerge 认出打早的 done tag；限流单独记成 `rate_limited`。#46：内部 review 要读被调用方的实现，判 false 要引用代码行，codex 严重度不许调低。#47：中文路径不再被 git 转义。 |
 | 0.5.5 | 2026-11-16 | #33：`story_dependencies` 里折成多行的流式列表不再丢项，认不出的行直接报错；BMad retro 脚本折的行由 `retro-item-done`、`flatten-deps` 合回一行。合流再次冲突时按 sprint 分支有没有合入改过冲突文件的提交，决定能不能再派子 agent（最多 3 次），输出和看板写明第几次、和哪一路。#34：派发前看可用内存（`mem_min_available_gb`）；内存吃紧时被回收的 worker 记成 `reclaimed`，一次重排一路；编译令牌 `build_slots` 和 `superh.py build-slot`；B1 bad_spec 回环的补丁用 `superh.py keep-patch` 存到 `.git/super-harness/lanes/`。#35：几路共用的递增编号合流时自动顺延（`sequences`）。#36：子模块指针冲突自动合并，ff 之后 `git submodule update`，cleanup 清子模块里的 lane 分支；手工 rebase 过的 lane 按新起点做 ledger 检查。#37：按负载抖动处理的测试用 `superh.py flaky` 留下依据，两路以上看板提示。#38：`/super-harness:run --epic 1-3` 限定范围。详见 changelog。 |

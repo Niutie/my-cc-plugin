@@ -11,7 +11,7 @@
 #   - HARNESS_REPO_ROOT                            — env var, absolute path to repo root
 #   - HARNESS_CONFIG_PATH                          — env var, absolute path to yaml file
 #   - HARNESS_ARTIFACTS_ROOT                       — env var, absolute artifacts dir path
-#   - HARNESS_SPRINT_STATUS_PATH                   — env var, absolute sprint-status.yaml path
+#   - HARNESS_SPRINT_STATUS_PATH                   — env var, absolute sprint-status.yaml path (BMad 7.x: harness-ledger.yaml)
 #   - HARNESS_DEFERRED_WORK_PATH                   — env var, absolute deferred-work.md path
 #
 # Fallback: missing field / file → use hardcoded default + stderr WARN. Aligned
@@ -169,6 +169,10 @@ fi
 
 HARNESS_ARTIFACTS_ROOT="$HARNESS_REPO_ROOT/$_rhc_artifacts_rel"
 HARNESS_SPRINT_STATUS_PATH="$HARNESS_ARTIFACTS_ROOT/sprint-status.yaml"
+# BMad 7.x：story 和状态在 ticket 树里，harness 自己的账本是 harness-ledger.yaml（issue #64）
+if [ -f "$HARNESS_REPO_ROOT/_bmad/method/scripts/tickets.py" ]; then
+    HARNESS_SPRINT_STATUS_PATH="$HARNESS_ARTIFACTS_ROOT/harness-ledger.yaml"
+fi
 HARNESS_DEFERRED_WORK_PATH="$HARNESS_ARTIFACTS_ROOT/deferred-work.md"
 
 # Cleanup source-time-only vars (NOT _RHC_SCRIPT_DIR — function needs it at call time)

@@ -98,6 +98,7 @@ from harness_config import (  # noqa: E402
     get_path_classifiers,
     get_verification_commands,
 )
+import harness_bmad  # noqa: E402
 import harness_spec  # noqa: E402
 
 # Repo-relative artifacts dir as string (terminating slash for legacy regex prefix
@@ -236,7 +237,7 @@ def compute_state(key, porcelain_result=None):
     md_path = _story_md(key)
     md_name = os.path.basename(md_path)
     state["story_md_path"] = md_path
-    is_build_spec = md_name.startswith("spec-")
+    is_build_spec = harness_spec.is_build_record(md_name)
     state["spec_status"] = harness_spec.spec_status(md_path) if (is_build_spec and os.path.exists(md_path)) else None
     state["pipeline"] = "legacy" if (state["stage1_committed"] and not is_build_spec) else "build"
     state["built_tag_exists"] = tag_exists(f"harness/{key}/built")
@@ -291,8 +292,10 @@ def _build_next_action(state, key, md_path):
                                + ", ".join(state["build_auto_result_files"]) + " (Status / Blocking condition); solo-dev decides")
         if st == "blocked":
             return "blocked", f"bmad-build-auto HALTed blocked — read `## Auto Run Result` in {md_path}; solo-dev decides"
-        if st == "done":
-            return "build-verify", f"build finished (spec status done) — run `harness-commit.py build-verify {key}`, then tag harness/{key}/built"
+        if st == "dropped":
+            return "blocked", f"the ticket was dropped ({md_path}) — solo-dev decides (abandon the story, or have it reopened in the ticket tree)"
+        if harness_spec.is_built(st):
+            return "build-verify", f"build finished (spec status {st}) — run `harness-commit.py build-verify {key}`, then tag harness/{key}/built"
         if st in ("draft", "ready-for-dev", "in-progress", "in-review"):
             return "build", f"resume B1: dispatch bmad-build-auto on the existing spec {md_path} (status {st} — it resumes from its own step)"
         return "build", "dispatch B1: bmad-build-auto for this story (fresh run)"
@@ -327,13 +330,13 @@ def _build_next_action(state, key, md_path):
                            f"in {md_path}; answer it, set status back (in-review), commit, then resume B3")
     # A B3 that has started and whose spec is not done yet is still in flight,
     # even if the trigger flag (followup_review_recommended) changed meanwhile.
-    b3_in_flight = bool(fs) and st not in ("done", None)
+    b3_in_flight = bool(fs) and st is not None and not harness_spec.is_built(st)
     codex_layer_skipped = state["codex_layer_skipped"]
     if (codex_fixed or followup_recommended or b3_in_flight or codex_layer_skipped) and not state["followup_tag_exists"]:
-        if fs and state["spec_status"] == "done" and state["head_sha"] and state["head_sha"] != fs:
+        if fs and harness_spec.is_built(st) and state["head_sha"] and state["head_sha"] != fs:
             return "followup-verify", (f"B3 follow-up pass already ran (HEAD moved past harness/{key}/followup-start) — "
                                        f"run `harness-commit.py build-verify {key}`, then tag harness/{key}/followup; do NOT dispatch B3 again")
-        if fs and state["spec_status"] == "done" and not state["worktree_clean"]:
+        if fs and harness_spec.is_built(st) and not state["worktree_clean"]:
             return "blocked-dirty", "follow-up review left a dirty worktree — inspect before re-running build-verify"
         if fs:
             return "followup", (f"resume B3: harness/{key}/followup-start exists, spec status {state['spec_status']} — "
@@ -371,6 +374,7 @@ def format_plain(state):
         f"story_key:               {state['key']}",
         f"codex_layer_skipped:     {state.get('codex_layer_skipped')}",
         f"story_status:            {state['story_status']}",
+        f"bmad_major / ticket_ref: {state.get('bmad_major')} / {state.get('ticket_ref')}",
         f"worktree_clean:          {state['worktree_clean']}",
         "",
         f"tag harness/.../start:        {state['start_tag_exists']}",
@@ -1115,7 +1119,7 @@ def read_story_status_for_resume(key):
     path = _story_md(key)
     if not os.path.exists(path):
         return None
-    if os.path.basename(path).startswith("spec-"):
+    if harness_spec.is_build_record(path):
         fm_status = harness_spec.spec_status(path)
         if fm_status:
             return fm_status
@@ -1167,7 +1171,10 @@ def list_in_flight():
 
 def committed_story_status(key):
     """Status of `key` in HEAD's sprint-status.yaml (single-line or block
-    form), or None. Ignores uncommitted worktree edits on purpose."""
+    form), or None. Ignores uncommitted worktree edits on purpose. BMad 7.x: the
+    status in HEAD's build record."""
+    if harness_bmad.is_v7(_REPO_ROOT):
+        return harness_bmad.status_at(_REPO_ROOT, "HEAD", key)
     rel = f"{ARTIFACTS_DIR}sprint-status.yaml"
     r = run(["git", "show", f"HEAD:{rel}"])
     if r.returncode != 0:
@@ -1360,6 +1367,11 @@ def main():
         return
 
     state = compute_state(args.key)
+    s7 = harness_bmad.story(_REPO_ROOT, args.key) if harness_bmad.is_v7(_REPO_ROOT) else None
+    # what pipeline.md §0.7 dispatches with: `ticket <TICKET_REF>`
+    state["bmad_major"] = 7 if harness_bmad.is_v7(_REPO_ROOT) else 6
+    state["ticket_ref"] = s7["ref"] if s7 else None
+    state["ticket_gates"] = {g: harness_bmad.gate_text(g) for g in s7["gates"]} if s7 else {}
     if args.format == "json":
         print(json.dumps(state, indent=2))
     else:
@@ -1367,4 +1379,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except harness_bmad.BmadError as err:
+        sys.exit(f"REASON=读不了 ticket 树：{err}")

@@ -452,7 +452,8 @@ other = [f for f in files if not f.startswith(art) or "/planning-artifacts/" in 
 docs = [f for f in other if re.search(r"\.(md|mdx|markdown|rst|adoc|txt)$", f, re.I)]
 if not other:   # documents delivered next to the spec: everything but the harness's own files
     own = re.compile(r"(/spec-[^/]*|/sprint-status\.yaml|/deferred-work\.md|/epic-[^/]*-(context|retro-[^/]*)\.md|"
-                     r"\.codex-(review\.md|skipped[^/]*)|/chore-retro-[^/]*)$|/spec-[^/]*\.md$")
+                     r"\.codex-(review\.md|skipped[^/]*)|/chore-retro-[^/]*|"
+                     r"/harness-ledger\.yaml|/tickets/(?:.*/)?(?:story|spike|bug)-[^/]*\.md|-retrospective\.md)$|/spec-[^/]*\.md$")
     docs = other = [f for f in files if f.endswith(".md") and not own.search(f)]
 focus = str(fm.get("codex_focus") or "").strip().lower()
 if focus not in ("document", "code"):

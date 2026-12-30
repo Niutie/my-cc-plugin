@@ -48,6 +48,7 @@ branch_prefix: story/
 copy_paths:
   - .claude/harness
   - .claude/skills
+  - .agents/skills      # BMad 7.x 装给多个 agent 时文件在这里，.claude/skills 里只是链接；没有这个目录就跳过
   - _bmad
   - .claude/settings.local.json
 

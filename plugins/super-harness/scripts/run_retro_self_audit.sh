@@ -63,8 +63,10 @@ fi
 
 ROOT="$(pwd)"
 SPRINT_STATUS="${ROOT}/_bmad-output/implementation-artifacts/sprint-status.yaml"
+V7=0
+if [ -f "$ROOT/_bmad/method/scripts/tickets.py" ]; then V7=1; fi   # BMad 7.x 没有这个文件（issue #64）
 
-if [ ! -f "$SPRINT_STATUS" ]; then
+if [ "$V7" = 0 ] && [ ! -f "$SPRINT_STATUS" ]; then
     echo "ERROR: sprint-status.yaml not found at $SPRINT_STATUS" >&2
     exit 1
 fi

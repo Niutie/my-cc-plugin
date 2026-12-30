@@ -20,8 +20,8 @@
     {
       "name": "super-harness",
       "source": "./plugins/super-harness",
-      "description": "BMad-based sprint orchestration (harness-zh merged in): run stories one at a time in-session (/super-harness:run-inline) or in parallel with one worktree + headless claude worker per story and a serial merge queue (/super-harness:run). Requires BMad 6.11+ (6.x, not 7.x yet) + uv.",
-      "version": "0.5.7"
+      "description": "BMad-based sprint orchestration (harness-zh merged in): run stories one at a time in-session (/super-harness:run-inline) or in parallel with one worktree + headless claude worker per story and a serial merge queue (/super-harness:run). Requires BMad 6.11+ (6.x) or 7.x + uv.",
+      "version": "0.6.0"
     },
     {
       "name": "ppt-maker",

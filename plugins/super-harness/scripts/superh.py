@@ -114,7 +114,7 @@ except ImportError:  # not on POSIX: the guard degrades to the O_EXCL-free check
 
 TERMINAL_FALLBACK = ("done", "wont-do", "cancelled", "canceled")
 CARRY_TAGS = ("built", "followup-start", "followup")
-LEDGER_TAKE_OURS_RE = re.compile(r"^(sprint-status\.yaml|epic-\d+-context\.md)$")
+LEDGER_TAKE_OURS_RE = re.compile(r"^(sprint-status\.yaml|harness-ledger\.yaml|epic-\d+-context\.md)$")
 LEDGER_UNION = ("deferred-work.md",)
 PERSON_STAGES = ("conflict", "held", "blocked", "failed", "quota", "crashed", "disk_full", "reclaimed",
                  "rate_limited")
@@ -163,7 +163,7 @@ DEFAULT_CONFIG = {
     "retro_barrier": True,
     "worktree_root": "",                 # 空 = <repo 上级目录>/<repo 名>.worktrees
     "branch_prefix": "story/",
-    "copy_paths": [".claude/harness", ".claude/skills", "_bmad",
+    "copy_paths": [".claude/harness", ".claude/skills", ".agents/skills", "_bmad",
                    ".claude/settings.local.json"],
     "link_paths": [],
     "prepare_command": "",
@@ -577,7 +577,8 @@ class Ctx:
             return "_bmad-output/implementation-artifacts"
 
     def sprint_file(self) -> Path:
-        return self.root / self.artifacts_rel() / "sprint-status.yaml"
+        """sprint-status.yaml; the harness's own ledger on a BMad 7.x project."""
+        return self.root / self.artifacts_rel() / _bmad().ledger_name(self.root)
 
     def terminal(self):
         try:
@@ -1026,16 +1027,33 @@ def _clean_token(t: str) -> str:
     return t.strip("'\"")
 
 
+def _bmad():
+    """harness_bmad: everything that differs between BMad 6.x and 7.x (issue #64)."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import harness_bmad  # noqa: E402
+    return harness_bmad
+
+
 def parse_sprint(path: Path):
     """Return (stories, epic_keys).
 
     stories: list of {key, status, deps} in file order; deps is None when the entry
     has no depends_on field (unknown), a list otherwise ([] = explicitly independent).
     epic_keys: {"epic-N": status, "epic-N-retrospective": status}.
-    Mirrors sprint-status.py layout handling (single-line + block entries)."""
-    if not path.exists():
+    Mirrors sprint-status.py layout handling (single-line + block entries).
+    BMad 7.x: the ticket tree rendered in the same layout; a story that must not be
+    dispatched yet also has `gates` (not refined, hitl, unknown, …)."""
+    hb = _bmad()
+    v7 = hb.is_v7(hb.root_of(path))
+    if not v7 and not path.exists():
         die(f"没找到 {path}：请先跑 bmad-sprint-planning")
-    lines = path.read_text(encoding="utf-8").splitlines()
+    try:
+        lines = hb.sprint_text(path).splitlines()
+        gates = hb.gates(path)
+    except hb.BmadError as e:
+        die(f"读不了 ticket 树：{e}")
     entries = []
     in_block = False
     base = None
@@ -1125,6 +1143,9 @@ def parse_sprint(path: Path):
             [s for s in stories if s["key"] in resolve_dep(k, stories)] if not k.startswith("epic-") else [])
         if len(hit) == 1:
             hit[0]["deps"] = list(deps)
+    for s in stories:
+        if gates.get(s["key"]):
+            s["gates"] = gates[s["key"]]
     return stories, epics
 
 
@@ -2579,6 +2600,8 @@ def cmd_keep_patch(ctx, a):
         env = dict(os.environ, GIT_INDEX_FILE=tmp_idx)
         git(["add", "-A"], cwd=wt, env=env)
         excl = [f":(exclude){ctx.artifacts_rel().rstrip('/')}/spec-*"]
+        if _bmad().is_v7(wt):
+            excl = [f":(exclude){_bmad().record_path(wt, key) or excl[0]}"]
         r = git(["diff", "--cached", "--binary", base, "--", ".", *excl], cwd=wt, env=env, raw=True)
         names = git(["diff", "--cached", "--name-only", base, "--", ".", *excl], cwd=wt, env=env).stdout.split()
     finally:
@@ -2925,6 +2948,9 @@ def analyze(ctx):
                         rs = epics.get(f"epic-{pe}-retrospective")
                         if rs is not None and rs != "done" and pe not in pend and pe not in stuck_epics:
                             reasons.append(f"epic {pe} 的 retro 还没 done")
+            for g in s.get("gates") or []:
+                row["external"].append(g)
+                reasons.append(_bmad().gate_text(g) or g)
             deps = row["deps"]
             if deps is None:
                 if cfg.get("no_deps_policy") == "serial":
@@ -3665,6 +3691,11 @@ def _prepare_body(ctx, lane):
         src = ctx.root / rel
         if src.exists():
             _place(src, wt / rel, True, placed, rel.rstrip("/"))
+    broken = _bmad().broken_skill_links(wt)
+    if broken:
+        fail(f"lane 里 .claude/skills 有 {len(broken)} 个断链（{', '.join(broken[:3])}…），worker 会找不到 bmad-build-auto。"
+             "BMad 7.x 装给多个 agent 时文件在 .agents/skills，把 `.agents/skills` 加进 parallel.yaml 的 copy_paths，"
+             "然后 abandon --yes 再重新 prepare", f"WORKTREE={wt}")
     unignored = _unignored_placed(wt, placed)
     if unignored:
         fail("补进 lane 的未入库路径没有被 .gitignore 忽略，lane 会是脏的（bmad-build-auto 会拒绝启动）。"
@@ -5207,11 +5238,62 @@ def cmd_submodule_advance(ctx, a):
     return 0
 
 
+def _resolve_ticket_files(ctx, lane, wt: Path, conflicted) -> tuple[list, set]:
+    """BMad 7.x: a build may leave a one-line note on a later ticket of its epic
+    (`tickets.py note`). Two lanes doing that conflict in tickets.toml or in the story
+    file. When the note is all this lane changed, take the sprint branch's file and add
+    the notes again with the same command; anything else stays a conflict."""
+    hb = _bmad()
+    tree = hb.container_rel(ctx.root)      # the lane's own tree can't be read mid-conflict
+    todo, resolved, handled = [], [], set()
+    for f in conflicted:
+        if not hb.is_ticket_file(tree, f):
+            continue
+        base, ours, theirs = (_stage_blob(wt, n, f) for n in (1, 2, 3))
+        if base is None or ours is None or theirs is None:
+            continue
+        added = hb.added_notes(os.path.basename(f), base.decode("utf-8", "replace"), theirs.decode("utf-8", "replace"))
+        if added is None:
+            continue
+        git(["checkout", "--ours", "--", f], cwd=wt)
+        git(["add", "--", f], cwd=wt)
+        handled.add(f)
+        todo.append((f, added))
+    epics = {e["slug"]: n for n, e in hb.board(ctx.root)["epics"].items()} if todo else {}
+    for f, added in todo:
+        for entry, note in added:
+            folder = Path(f).parent.parent.name
+            nested = Path(f).parent.parent.parent.name == "tickets"
+            ref = os.path.basename(f) if entry is None else (f"{epics.get(folder)}.{entry}" if nested else entry)
+            try:
+                hb.tickets_write(wt, "note", ref, note)
+            except hb.BmadError as e:
+                # its build started in the meantime and has already read the ticket
+                msg = f"没能把备注补回 ticket {ref}（{str(e)[:160]}）：{note}"
+                print(f"WARN={msg}")
+                if lane is not None:
+                    lane.setdefault("notes", []).append(msg)
+        git(["add", "--", f], cwd=wt)
+        resolved.append(f"{f} (取 sprint 分支版本，补回 {len(added)} 条备注)")
+    return resolved, handled
+
+
+def _check_ticket_tree(ctx, lane, wt: Path):
+    """BMad 7.x: the merged ticket tree still loads."""
+    if not _bmad().is_v7(ctx.root):
+        return
+    try:
+        _bmad().board(wt)
+    except _bmad().BmadError as e:
+        _hold(ctx, lane, "ledger", f"合流 rebase 后 ticket 树读不出来：{e}；sprint 分支未改动", f"WORKTREE={wt}")
+
+
 def _auto_resolve(ctx, wt: Path, artifacts_rel: str, lane=None):
     """Resolve conflicts in the shared ledgers. During a rebase, stage 2 ('ours') is
     the sprint branch being rebased onto, stage 3 ('theirs') the story's commit.
       sprint-status.yaml / epic-N-context.md → sprint 分支版本（build-sync 会把本 story 的状态写回）
       deferred-work.md                        → 按 FU 三方合并（追加型账本，issue #30）
+      ticket 树（BMad 7.x）                   → sprint 分支版本，再把本路加的备注重放上去（issue #64）
     Returns (resolved, remaining)."""
     resolved, remaining = [], []
     prefix = artifacts_rel.rstrip("/") + "/"
@@ -5220,6 +5302,10 @@ def _auto_resolve(ctx, wt: Path, artifacts_rel: str, lane=None):
     if ctx is not None and lane is not None and (ctx.config.get("submodules") or {}):
         sub_resolved, handled = _resolve_submodules(ctx, lane, wt, conflicted)
         resolved += sub_resolved
+    if ctx is not None and _bmad().is_v7(ctx.root):
+        tk_resolved, tk_handled = _resolve_ticket_files(ctx, lane, wt, conflicted)
+        resolved += tk_resolved
+        handled = set(handled) | tk_handled
     for f in conflicted:
         if f in handled:
             continue
@@ -5740,6 +5826,9 @@ def _verify_reason(ctx, lane) -> str:
 def _ledger_excludes(ctx) -> list:
     prefix = ctx.artifacts_rel().rstrip("/") + "/"
     out = [f":(exclude,glob){prefix}sprint-status.yaml", f":(exclude,glob){prefix}epic-*-context.md"]
+    if _bmad().is_v7(ctx.root):
+        out.append(f":(exclude,glob){prefix}{_bmad().LEDGER_NAME}")
+        out.append(f":(exclude,glob){_bmad().container_rel(ctx.root) or prefix}**/tickets.toml")
     out += [f":(exclude,glob){prefix}{n}" for n in LEDGER_UNION]
     out += [f":(exclude,glob){p}" for p in (ctx.config.get("submodules") or {})]
     return out
@@ -6262,6 +6351,7 @@ def _integrate(ctx, lane):
     lane["phase"] = "integrating"
     ctx.save_lane(lane)
     _check_ledger(ctx, lane, wt)
+    _check_ticket_tree(ctx, lane, wt)
     _submodule_check(ctx, lane, wt)
     # issue #45: what the rebase changed inside the story's commits, the project's
     # merge hook, and the worker's word on B1's verification (read by _run_verify)
@@ -6549,14 +6639,10 @@ def cmd_spec_decisions(ctx, a):
         path = Path(a.spec).resolve()
     else:
         top = git(["rev-parse", "--show-toplevel"]).stdout.strip() or str(ctx.root)
-        art = Path(top) / ctx.artifacts_rel()
-        try:
-            name = _harness_spec_mod().resolve_story_md(a.key, str(art))
-        except (ImportError, AttributeError):
-            name = None
-        if not name:
-            die(f"没找到 {a.key} 的 spec（{art}），用 --spec 指定")
-        path = art / name
+        rel = _harness_spec_mod().find_story_md(a.key, top, ctx.artifacts_rel())
+        if not rel:
+            die(f"没找到 {a.key} 的 spec（{Path(top) / ctx.artifacts_rel()}），用 --spec 指定")
+        path = Path(top) / rel
     if not path.is_file():
         die(f"spec 不存在：{path}")
     try:
@@ -6632,16 +6718,14 @@ def _porcelain_path(ln: str) -> str:
 
 
 def _lane_spec(ctx, key, wt: Path):
-    art = ctx.artifacts_rel().rstrip("/")
-    try:
-        name = _harness_spec_mod().resolve_story_md(key, str(wt / art))
-    except (ImportError, AttributeError):
-        name = None
-    return f"{art}/{name}" if name and name.startswith("spec-") else None
+    rel = _harness_spec_mod().find_story_md(key, wt, ctx.artifacts_rel())
+    return rel if rel and _bmad().is_build_record(rel) else None
 
 
 def _lane_results(ctx, wt: Path) -> list:
     art = ctx.artifacts_rel().rstrip("/")
+    if _bmad().is_v7(wt):
+        return _harness_spec_mod().build_auto_result_files(f"{wt / art}/")
     try:
         return sorted(f"{art}/{f}" for f in os.listdir(wt / art)
                       if f.startswith("bmad-build-auto-result-") and f.endswith(".md"))
@@ -6742,7 +6826,8 @@ def _reopen(ctx, lane, *, title: str, entries, status, subject: str, log_line: s
     moved = []
     for ln in list(dirty):
         p = _porcelain_path(ln)
-        if ln.startswith("?? ") and p.startswith(art) and p.endswith((".patch", ".diff")):
+        if ln.startswith("?? ") and p.endswith((".patch", ".diff")) and \
+                (p.startswith(art) or (spec and os.path.dirname(p) == os.path.dirname(spec))):
             dst = ctx.state / "patches" / key / os.path.basename(p)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(wt / p), str(dst))
@@ -6776,6 +6861,9 @@ def _reopen(ctx, lane, *, title: str, entries, status, subject: str, log_line: s
         if target and target != cur:
             text = _with_status(text, target)
         write_atomic(sp, text)
+        if target and target != cur and _bmad().is_v7(wt):
+            # `mark` also clears blocked_at / blocked_reason, which 7.x reads as blocked
+            _bmad().mark(wt, key, target)
         tracked_results = [r for r in results if git(["ls-files", "--error-unmatch", "--", r], cwd=wt).returncode == 0]
         for r in results:
             if r not in tracked_results:
@@ -6799,7 +6887,8 @@ def _reopen(ctx, lane, *, title: str, entries, status, subject: str, log_line: s
     tags = harness_tags(ctx).get(key, set())
     # only while B3 still has to run: a spec left `done` means B3 already ran, and
     # moving the tag onto HEAD would make harness-state dispatch it again
-    if "followup-start" in tags and "followup" not in tags and head and out.get("status") not in ("done", None):
+    if "followup-start" in tags and "followup" not in tags and head and out.get("status") and \
+            not _bmad().is_built(out["status"]):
         git(["tag", "-f", f"harness/{key}/followup-start", head], cwd=wt)
         out["moved_tag"] = f"harness/{key}/followup-start"
     return out
@@ -7239,6 +7328,8 @@ def _artifact_rel(ctx, name: str) -> str:
 
 def _story_status_at(ctx, rev: str, key: str):
     """Status of `key` in sprint-status.yaml as of commit `rev` (None: unreadable)."""
+    if _bmad().is_v7(ctx.root):
+        return _bmad().status_at(ctx.root, rev, key)
     blob = _blob_at(ctx, rev, f"{ctx.artifacts_rel().rstrip('/')}/sprint-status.yaml")
     if not blob:
         return None
@@ -7479,7 +7570,7 @@ def retro_gate_plan(ctx, lanes, stages, new_keys, queued) -> dict | None:
     if main["pending"]:
         held = list(new_keys)
     for k in waiting:
-        lp = pending_dev_retro(ctx, Path(lanes[k]["worktree"]) / ctx.artifacts_rel() / "sprint-status.yaml")
+        lp = pending_dev_retro(ctx, Path(lanes[k]["worktree"]) / ctx.artifacts_rel() / ctx.sprint_file().name)
         if lp["pending"]:
             (held if main["pending"] else regate).append(k)
     for k in blocked:
@@ -7771,7 +7862,7 @@ def _retry_check_worktree(ctx, lane, reset: bool):
                 cwd=ctx.root).stdout.strip() or lane.get("base", "")
     ahead = git(["rev-list", "--count", f"{start}..HEAD"], cwd=wt).stdout.strip() if start else ""
     try:
-        spec = _harness_spec_mod().resolve_story_md(key, str(wt / ctx.artifacts_rel()))
+        spec = _harness_spec_mod().find_story_md(key, wt, ctx.artifacts_rel())
     except (ImportError, AttributeError):
         spec = "?"
     if ahead != "0" or spec:
@@ -8329,6 +8420,16 @@ def cmd_doctor(ctx, _a):
             print(f"PROBLEM={rel}：有未跟踪且未被忽略的文件（{', '.join(loose[:3])}），复制进 lane 后 lane 会是脏的")
         elif rel not in problems and not any(p.startswith(rel + "/") for p in problems):
             print(f"OK={rel}（{'已入库' if tracked else '被 .gitignore 忽略，开 lane 时复制'}）")
+    skills = ctx.root / ".claude" / "skills"
+    agents = ".agents/skills"
+    if skills.is_dir() and any(p.is_symlink() and f"{agents}/" in os.readlink(p) for p in skills.iterdir()) \
+            and agents not in [p.rstrip("/") for p in ctx.config.get("copy_paths") or []] \
+            and not git(["ls-files", "--", agents], cwd=ctx.root).stdout.strip():
+        print(f"PROBLEM={agents}：.claude/skills 里是指向它的链接，它没入库，也不在 parallel.yaml 的 copy_paths 里，"
+              f"lane 里会是断链。把 `{agents}` 加进 copy_paths")
+        links_broken = True
+    else:
+        links_broken = False
     gi = ctx.root / ".gitignore"
     gi_lines = {ln.strip() for ln in gi.read_text(encoding="utf-8").splitlines()} if gi.exists() else set()
     for rel in ctx.config.get("link_paths") or []:
@@ -8350,7 +8451,7 @@ def cmd_doctor(ctx, _a):
               "（配置已改用 .claude/harness/parallel.yaml），确认新配置无误后可以删除")
     for w in _submodule_config_warnings(ctx):
         print(f"WARN={w}")
-    print("STATUS=" + ("attention" if problems else "ok"))
+    print("STATUS=" + ("attention" if problems or links_broken else "ok"))
     return 0
 
 
@@ -8366,8 +8467,12 @@ def _closeout_leftovers(ctx, dirty_lines):
             continue
         if "done" in harness_tags(ctx).get(key, set()):
             continue
-        for name in ("sprint-status.yaml", "deferred-work.md", f"{key}.codex-skipped.json"):
+        for name in (ctx.sprint_file().name, "deferred-work.md", f"{key}.codex-skipped.json"):
             allowed.setdefault(f"{art}/{name}", set()).add(key)
+        if _bmad().is_v7(ctx.root):     # build-sync marks the ticket done in its build record
+            rec = _bmad().record_path(ctx.root, key)
+            if rec:
+                allowed.setdefault(rec, set()).add(key)
     keys = set()
     for ln in dirty_lines:
         path = ln[3:].strip().strip('"')
@@ -8656,6 +8761,8 @@ def main(argv=None) -> int:
     }[a.cmd]
     try:
         return fn(ctx, a)
+    except _bmad().BmadError as e:
+        die(f"读不了 ticket 树：{e}")
     except Interrupted as e:
         # a child process group was running; run_group already killed it
         print("STATUS=halt")

@@ -280,6 +280,26 @@ BUILD_SEVERITY_BLOCK = """**review 的运行场景和定级（issue #53）**：�
 3. 「要新增机制」「超出本 story 范围」「改动太大」说的是修复成本，不能当 reject 的理由。finding 成立就保留原来的严重度：范围内能修的修掉，修不了的 defer 进 `deferred:` 并写上 `severity`。reject 只用于 finding 本身不成立。
 4. 以「实际不会发生」为由 reject 时，写出触发它需要的具体条件，以及代码里哪一处排除了这个条件（文件和行号）。写不出来就按成立处理。"""
 
+# Issue #64: BMad 7.x renamed what the rest of this suffix (and pipeline.md) calls the
+# spec, its finished status and the review loop. One table instead of a second suffix.
+BMAD7 = (_REPO_ROOT / "_bmad/method/scripts/tickets.py").is_file()
+BMAD7_WORDS = """- 「spec」「spec 文件」指 ticket 的 build 产物，路径由 `tickets.py find <ref>` 的 `plan` 给出（`<type>-<slug>-result.md`，沿用旧文件时是 `-plan.md`），也可以用 `python3 .claude/harness/scripts/harness-state.py <story key> --story-md` 取。文件名不由你定。
+- 「spec 是 done」指 `status: built`。`done` 由 harness 合流或收口之后标，你不要写 `done`，也不要跑 `tickets.py mark <ref> done`。
+- `bad_spec` 指 `bad_plan`，`Spec Change Log` 指 `## Plan Change Log`。
+- `sprint-status.yaml` 指 ticket 树（story 和状态）加 `harness-ledger.yaml`（retro 行动项），两样都不要改。`tickets.toml` 和 story 文件也不要改，唯一的例外是 bmad-build-auto 自己规定的 `tickets.py note`。"""
+BUILD_BMAD7_BLOCK = f"""**这个项目用 BMad 7.x**：本后缀和 harness 文档沿用 6.x 的叫法，按下面的对应关系读：
+
+{BMAD7_WORDS}
+
+另外三条只在 7.x 生效：
+
+1. intent 写着 `review: thorough`。调用 render_skill.py 时要带 `--set workflow.review=thorough`，收尾后产物的 frontmatter 应该是 `review: thorough`，`lenses_ran` 里有全部 thorough 组的 lens。漏了这个参数只会跑一个 lens。
+2. 走 oneshot 路线时没有实现子 agent，`context:` 里挂的实现清单（bmad-build-implement-suffix.md）由你自己先读再动手。
+3. 停在 `blocked` 时照 HALT 协议跑 `tickets.py mark`，让 `blocked_reason` 落进产物，harness 靠它判断怎么续。"""
+OTHER_BMAD7_BLOCK = f"""**这个项目用 BMad 7.x**：harness 文档沿用 6.x 的叫法，按下面的对应关系读：
+
+{BMAD7_WORDS}"""
+
 # Issue #46: on frontend-only diffs the internal review judged backend-contract
 # bugs false (the callee is not in the diff): 401 findings, 0 high; codex found
 # 22 high on the same stories. The triage runs in the agent that runs
@@ -531,6 +551,8 @@ def build_suffix(stage: str) -> str:
         blocks = [BUILD_CONTRACT_BLOCK, BUILD_DEFERRED_NOTICE_BLOCK, _verification_block(), *slot, *heavy, *sub,
                   FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK, BUILD_SELF_REPORT_BLOCK, done, BUILD_ANSWER_POLICY_NOTE,
                   ANSWER_POLICY_BLOCK]
+        if BMAD7:
+            blocks.insert(1, BUILD_BMAD7_BLOCK)
         blocks.insert(1, BUILD_REVIEW_CONTRACT_BLOCK)
         blocks.insert(2, BUILD_SEVERITY_BLOCK)
         blocks.insert(3, DEFERRED_STATE_BLOCK)
@@ -540,6 +562,8 @@ def build_suffix(stage: str) -> str:
         blocks = [Q6_FULLSTACK_REVIEW_BLOCK, IMPLEMENT_MARKER_BLOCK, *slot, *heavy, *sub, BACKGROUND_BLOCK, FLAKY_BLOCK, TASK_TOOLS_BAN_BLOCK,
                   done, ANSWER_POLICY_BLOCK]
         return "\n\n---\n\n".join(blocks)
+    if BMAD7:
+        blocks.append(OTHER_BMAD7_BLOCK)
     blocks += slot + heavy + sub
     if stage in ("4", "chore"):
         blocks.append(BACKGROUND_BLOCK)

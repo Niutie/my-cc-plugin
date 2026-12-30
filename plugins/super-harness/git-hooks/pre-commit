@@ -72,6 +72,11 @@ ARTIFACTS_RE="$(printf '%s' "$ARTIFACTS_REL" | sed 's/[][\.*^$+?(){}|]/\\&/g')"
 # 文件名部分单独成变量：build_pipeline_test.sh G1 直接抽这一行做回归。
 RETRO_SPEC_NAME_RE='(spec-)?[0-9]+-[0-9]+[a-z]?-[^/.]*\.md$'
 RETRO_TRIGGER="^${ARTIFACTS_RE}/${RETRO_SPEC_NAME_RE}"
+# BMad 7.x（issue #64）：build 产物在 ticket 树里，叫 <type>-<slug>-result.md（沿用旧文件时是 -plan.md）；
+# epic 自己的 epic-<slug>-result.md 不在 tickets/ 下面，不触发。
+if [ -f "$REPO_ROOT/_bmad/method/scripts/tickets.py" ]; then
+    RETRO_TRIGGER="${RETRO_TRIGGER}|/tickets/(story|spike|bug)-[^/]*-(result|plan)\.md\$"
+fi
 DEFERRED_WORK_PATH="${ARTIFACTS_REL}/deferred-work.md"
 
 # Source the shared schema validation library if present (v0.1.27+). Falls
@@ -128,7 +133,9 @@ if grep -qE "$RETRO_TRIGGER" <<<"$ADDED_PATHS"; then
     # 250/251/其它在 block 模式下拦（无法确认没有 pending，fail-closed），warn 模式只提示。
     # grep_pending_dev_retro_items.sh 对「文件缺失 / 块缺失」同样按 0 项处理，
     # dispatcher 放行的情形本 hook 不能再拦，否则 bmad-build-auto 收尾 commit 失败。
-    if [ ! -f "$SPRINT_STATUS_ABS" ]; then
+    if [ ! -f "$SPRINT_STATUS_ABS" ] && [ "${SPRINT_STATUS_ABS##*/}" = harness-ledger.yaml ]; then
+        RETRO_RC=-1      # 7.x：第一次 retro 之前没有账本，静默放行
+    elif [ ! -f "$SPRINT_STATUS_ABS" ]; then
         echo "NOTE: gate ① 跳过：未找到 sprint-status.yaml（${SPRINT_STATUS_ABS}），无 retro action items 可查。" >&2
         RETRO_RC=-1
     elif ! grep -qE '^retro_action_items:' "$SPRINT_STATUS_ABS"; then

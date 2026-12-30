@@ -120,6 +120,7 @@ try:
 except ImportError:  # pragma: no cover — older deployed harness_config
     def get_parked_statuses():
         return ()
+import harness_bmad  # noqa: E402  (BMad 6.x / 7.x — issue #64)
 import harness_spec  # noqa: E402  (story spec resolution — BMad 6.11+ spec-<key>.md layout)
 
 def _compute_artifacts_dir_str() -> str:
@@ -538,6 +539,38 @@ BLACKLIST_PATTERNS.append(
     if _BMAD_OUTPUT_PREFIX else "_bmad-output/.harness-logs/**"
 )
 
+# --- BMad 7.x ticket tree (issue #64) ---
+#
+# 7.x keeps the build record and the retrospective in the ticket tree
+# (`_bmad-output/<initiative>/tickets/…`), outside ARTIFACTS_DIR. The harness's own
+# files (codex report, markers, deferred-work.md, harness-ledger.yaml, chore specs)
+# stay in ARTIFACTS_DIR.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+BMAD7 = harness_bmad.is_v7(_REPO_ROOT)
+LEDGER_FILE = harness_bmad.ledger_name(_REPO_ROOT)
+
+
+def _is_doc_path(path):
+    """Under the harness's or BMad's document folders, i.e. not project code."""
+    if path.startswith(ARTIFACTS_DIR):
+        return True
+    if not BMAD7:
+        return False
+    tree = harness_bmad.container_rel(_REPO_ROOT)
+    return bool(tree and path.startswith(tree)) or \
+        bool(_BMAD_OUTPUT_PREFIX and path.startswith(_BMAD_OUTPUT_PREFIX))
+
+
+def _is_own_ticket_file(path, key, epic, spec):
+    """7.x: `path` is the ticket-tree file this stage writes: the story's build
+    record, or on stage 6 the epic's retrospective."""
+    if not BMAD7:
+        return False
+    if spec["story_md"] and path == harness_spec.story_md_path(key, ARTIFACTS_DIR):
+        return True
+    return bool(spec["epic_retro"] and epic and path == harness_bmad.retro_path(_REPO_ROOT, epic))
+
+
 # --- Story status reader (used by dev-result / review-findings consistency check) ---
 #
 # Review 2026-06-10 finding #76: the capture group used to be `(\w+)`, which
@@ -576,7 +609,7 @@ def _read_story_status_ex(key):
     path = harness_spec.story_md_path(key, ARTIFACTS_DIR)
     # bmad-build(-auto) specs keep status in YAML frontmatter (`status: done`,
     # often followed by a vocabulary comment the body-line regex would swallow).
-    if os.path.basename(path).startswith("spec-") and os.path.exists(path):
+    if harness_spec.is_build_record(path) and os.path.exists(path):
         fm_status = harness_spec.spec_status(path)
         if fm_status:
             return fm_status, True
@@ -1008,6 +1041,10 @@ STAGES = {
 
 # --- Sprint-status auto-sync helpers (chore-harness-epic-4-orchestration-observations T1) ---
 #
+# 7.x: same rows, the ledger is harness-ledger.yaml
+for _spec in STAGES.values():
+    _spec["global_files"] = [LEDGER_FILE if f == harness_bmad.SPRINT_NAME else f for f in _spec["global_files"]]
+
 # Three helpers replace the scattered "main agent fallback `sprint-status.py
 # set ...`" pattern in run-sprint.md §1 阶段 ②/⑤/⑥. Sync responsibility now
 # lives entirely in harness-commit.py — main agent doesn't have to remember
@@ -1070,14 +1107,16 @@ def _sync_sprint_status_for_stage(stage, key, epic):
     if stage == "build-sync":
         transitions.append((key, "done"))
         ek = harness_spec.epic_of_key(key)
-        if ek:
+        if ek and not BMAD7:
             conditional.append((f"epic-{ek}", "backlog", "in-progress"))
     elif stage == "2":
         transitions.append((key, "review"))
     elif stage == "5":
         transitions.append((key, "done"))
     elif stage == "6":
-        if epic:
+        # 7.x: the retrospective file itself says the retro ran, and the epic is closed
+        # by Sofia (bmad-agent-po), so there is nothing to flip
+        if epic and not BMAD7:
             transitions.append((f"epic-{epic}-retrospective", "done"))
             # An epic that still holds parked stories (issue #15) is not finished:
             # leave epic-N as it is so the parked work stays visible.
@@ -1986,12 +2025,17 @@ def is_i18n_locale_json(path):
     return any(seg in _I18N_LOCALE_DIR_SEGMENTS for seg in segments[:-1])
 
 
-def is_out_of_scope_bmad_output(path):
+def is_out_of_scope_bmad_output(path, key=None, epic=None, spec=None):
     """Return True if `path` lives under the _bmad-output/ tree but OUTSIDE the
     in-scope implementation-artifacts/ subtree (issue #5). Such paths are
     sibling BMad planning docs (brainstorming/, planning-artifacts/, research/,
     ...) that must not be swept into a story commit. Returns False when the
-    guard is disabled (_BMAD_OUTPUT_PREFIX is None)."""
+    guard is disabled (_BMAD_OUTPUT_PREFIX is None). 7.x: the ticket tree is out of
+    scope too, except the file this stage writes (pass key / epic / spec)."""
+    if spec is not None and _is_own_ticket_file(path, key, epic, spec):
+        return False
+    if BMAD7 and _is_doc_path(path):
+        return not path.startswith(ARTIFACTS_DIR)
     if _BMAD_OUTPUT_PREFIX is None:
         return False
     if not path.startswith(_BMAD_OUTPUT_PREFIX):
@@ -2388,7 +2432,7 @@ def cross_story_ok(path, key, epic, cross_story_allowlist=None, chore_retro=Fals
     # compiles the epic context cache while building this story's spec).
     if harness_spec.is_story_owned_artifact(fname, key):
         return True
-    if fname in ("sprint-status.yaml", "deferred-work.md"):
+    if fname in (LEDGER_FILE, "deferred-work.md"):
         return True
     if epic and re.fullmatch(rf"epic-{re.escape(epic)}-retro-.+\.md", fname):
         return True
@@ -2440,6 +2484,8 @@ def classify(path, key, epic, spec, cross_story_allowlist=None):
     project-code bucket and were silently committed under the current story,
     bypassing artifact classification AND cross-story isolation.
     """
+    if _is_own_ticket_file(path, key, epic, spec):
+        return "expected"
     if ARTIFACT_RE.match(path):
         if is_expected_artifact(path, key, epic, spec, cross_story_allowlist):
             return "expected"
@@ -2651,7 +2697,7 @@ def _build_commit_lines(base, spec_path):
         if run(["git", "merge-base", "--is-ancestor", sha, full]).returncode != 0:
             continue
         files = run(["git", "diff-tree", "--no-commit-id", "--name-only", "-r", sha]).stdout.split()
-        if any(not f.startswith(ARTIFACTS_DIR) for f in files):
+        if any(not _is_doc_path(f) for f in files):
             pre.append(f"PRE_BASELINE_COMMIT={sha[:12]} {subj[:160]}")
     if pre:
         out.extend(pre)
@@ -2705,10 +2751,11 @@ def run_build_verify(key, base=None):
 
     if not os.path.exists(spec_path):
         halts.append(f"SPEC_MISSING={spec_path}")
-        status = None
+        status, built = None, False
     else:
         fm = harness_spec.parse_frontmatter(spec_path)
         status = str(fm.get("status") or "").strip().lower() or None
+        built = harness_spec.is_built(status)
         infos.append(f"SPEC_FILE={spec_path}")
         infos.append(f"SPEC_STATUS={status}")
         if fm.get("baseline_revision"):
@@ -2718,10 +2765,10 @@ def run_build_verify(key, base=None):
         infos.append(f"DEFERRED_COUNT={len(deferred) if isinstance(deferred, list) else 0}")
         infos.append("CODEX_LAYER_SKIPPED=" + ("true" if harness_spec.codex_layer_skipped(spec_path) else "false"))
         todo, total = harness_spec.unchecked_tasks(spec_path)
-        if status == "done" and todo:
+        if built and todo:
             # issue #63: a done spec whose task boxes were never ticked
             infos.append(f"TASKS_UNCHECKED={todo}/{total}")
-            infos.append(f"WARN=spec 已是 done，Tasks 里还有 {todo}/{total} 个勾选框没勾。逐条核对：做完的勾上，没做的补做，"
+            infos.append(f"WARN=spec 已是 {status}，Tasks 里还有 {todo}/{total} 个勾选框没勾。逐条核对：做完的勾上，没做的补做，"
                          "或者写明为什么不做；build-sync 会拦下没处理的")
         arr = harness_spec.section_text(spec_path, "Auto Run Result")
         if arr is None:
@@ -2732,7 +2779,12 @@ def run_build_verify(key, base=None):
                 arr = alt[1]
                 infos.append(f"AUTO_FIXED=auto-run-result-heading level=h{alt[0]} "
                              "action=accepted (expected `## Auto Run Result`; spec not modified)")
-        if status != "done":
+        if BMAD7 and built:
+            infos.append(f"REVIEW={fm.get('review') or 'missing'} lenses_ran={','.join(str(x) for x in fm.get('lenses_ran') or []) or 'none'}")
+            if fm.get("review") != "thorough":
+                infos.append("WARN=这一轮的 review 不是 thorough：7.x 默认只跑一个 lens，派 B1 / B3 的 intent 里要写明"
+                             " `review: thorough`（pipeline.md §0.7）。内部 review 比 6.x 薄，建议补一轮 B3")
+        if not built:
             halts.append(f"SPEC_STATUS_NOT_DONE={status}")
             if arr:
                 for ln in arr.strip().splitlines()[:6]:
@@ -2749,8 +2801,8 @@ def run_build_verify(key, base=None):
     # A done spec whose range touches nothing outside the artifacts dir means
     # nothing was implemented (the spec itself is always in the range, so an
     # "empty range" check could never fire).
-    if status == "done" and not any(not p.startswith(ARTIFACTS_DIR) for _st, p in changed):
-        halts.append(f"NO_CODE_CHANGE=only {ARTIFACTS_DIR} files changed in {base[:12]}..HEAD")
+    if built and not any(not _is_doc_path(p) for _st, p in changed):
+        halts.append(f"NO_CODE_CHANGE=only {_BMAD_OUTPUT_PREFIX if BMAD7 and _BMAD_OUTPUT_PREFIX else ARTIFACTS_DIR} files changed in {base[:12]}..HEAD")
     for _st, p in changed:
         if os.path.basename(p).startswith("bmad-build-auto-result-"):
             result_files.add(p)
@@ -2777,8 +2829,12 @@ def run_build_verify(key, base=None):
         if pat:
             halts.append(f"BLACKLIST={p} ({pat})")
             continue
-        if is_out_of_scope_bmad_output(p) and p not in planning_allowlist:
-            halts.append(f"OUT_OF_SCOPE_BMAD={p}")
+        if is_out_of_scope_bmad_output(p, key, None, STAGES["build-sync"]) and p not in planning_allowlist:
+            # 7.x: a build may leave a one-line note on a later ticket (`tickets.py note`)
+            if BMAD7 and harness_bmad.note_only_change(_REPO_ROOT, base, "HEAD", p):
+                infos.append(f"TICKET_NOTE={p}")
+            else:
+                halts.append(f"OUT_OF_SCOPE_BMAD={p}")
             continue
         # Nested paths under the artifacts dir: cross_story_ok only judges direct
         # children; anything nested is an unexpected artifact, same rule as the
@@ -2882,6 +2938,8 @@ def _story_status_in(text, key):
 
 
 def _story_done_at(rev, key):
+    if BMAD7:
+        return harness_bmad.status_at(_REPO_ROOT, rev, key) == "done"
     rel = str(get_sprint_status_path())
     root = run(["git", "rev-parse", "--show-toplevel"]).stdout.strip()
     try:
@@ -2932,7 +2990,7 @@ def check_closeout(key, accept_followup="", accept_unchecked=""):
     info lines, commit body lines). A reason given on the command line lets it pass
     and is kept in the commit message."""
     spec_path = harness_spec.story_md_path(key, ARTIFACTS_DIR)
-    if not os.path.basename(spec_path).startswith("spec-") or not os.path.exists(spec_path):
+    if not harness_spec.is_build_record(spec_path) or not os.path.exists(spec_path):
         return [], [], []
     halts, infos, body = [], [], []
     if harness_spec.parse_frontmatter(spec_path).get("followup_review_recommended") is True:
@@ -3188,8 +3246,7 @@ def main():
             if os.path.exists(spec_md):
                 try:
                     try:
-                        with open(str(get_sprint_status_path()), "r", encoding="utf-8") as f:
-                            statuses = harness_spec.sprint_story_statuses(f.read())
+                        statuses = harness_spec.sprint_story_statuses(harness_bmad.sprint_text(get_sprint_status_path()))
                     except OSError:
                         statuses = {}
                     imported = harness_spec.import_spec_deferred_detail(
@@ -3220,6 +3277,7 @@ def main():
                     sync_notes.append(f"WARN=epic {epic} 同一天有几份 retro 文档，用最后入库的 {retro_md}"
                                       f"（没用：{'、'.join(same_day)}）")
                 if retro_md:
+                    harness_bmad.ensure_ledger(get_sprint_status_path())
                     seeded = _seed_retro_action_items(epic, retro_md, str(get_sprint_status_path()))
                     for code, _title, _category in seeded:
                         auto_sync_log.append(("seed", f"epic-{epic}-retro.{code}", "pending"))
@@ -3291,7 +3349,7 @@ def main():
         extras = [(xy, p) for xy, p in paths if classify(p, key, epic, spec, xs4) != "expected"]
 
         def _stage4_ok(p):
-            return (not matches_blacklist(p) and not is_out_of_scope_bmad_output(p)
+            return (not matches_blacklist(p) and not is_out_of_scope_bmad_output(p, key, epic, STAGES["4"])
                     and cross_story_ok(p, key, epic, xs4)
                     and classify(p, key, epic, STAGES["4"], xs4) in ("expected", "project"))
 
@@ -3351,7 +3409,7 @@ def main():
     out_of_scope_bmad = []
     planning_writebacks = []
     for _, p in paths:
-        if not is_out_of_scope_bmad_output(p):
+        if not is_out_of_scope_bmad_output(p, key, epic, spec):
             continue
         if p in planning_allowlist:
             planning_writebacks.append(p)
@@ -3571,4 +3629,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except harness_bmad.BmadError as err:
+        emit("STATUS=halt")
+        emit(f"REASON=读不了 ticket 树：{err}")
+        sys.exit(1)

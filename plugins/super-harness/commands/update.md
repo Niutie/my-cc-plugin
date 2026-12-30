@@ -252,6 +252,8 @@ echo "GITIGNORE_EXIT=$?"
      yaml 模板新增 retro_gate（warn | block，默认 warn），需要硬拦截时手工加上
   ⑥ yaml 模板新增 codex_skip_gate（warn | block，默认 warn）：epic retro 之前还有没补跑的
      codex-skipped marker 时，block 会先跑 codex-catchup，需要时手工加上
+  ⑦ BMad 7.x 项目：superh.py doctor 输出 `PROBLEM=.agents/skills` 时，在 parallel.yaml 的
+     copy_paths 里加一行 `- .agents/skills`（update 不覆盖这份配置）
 ```
 
 把 TaskCreate 任务标 `completed`，退出码 0。

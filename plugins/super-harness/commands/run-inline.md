@@ -12,6 +12,8 @@ allowed-tools: Bash, Read, Edit, Write, Agent, Task, AskUserQuestion
 
 子 agent 一律在后台运行（传了 `run_in_background: false` 也一样）。派出之后可以结束本轮，完成通知会唤醒你。只有正文最后一行是结束标记 `SUPERH_RESULT: <对象> <阶段> <ok|blocked|failed>`、并且该阶段验收通过的通知才算这一步做完（P§−1 (a)）。没有标记的是中途通知，继续等，不要重派；不是你直接派出的子 agent 的通知，按 P§−1 (a) 转给派它的子 agent。
 
+第 0 步的运行条件探测给出 `BMAD_MAJOR=7` 时，再读一遍 P§0.7：story 来自 ticket 树，B1、B3、⑥ 的 prompt 换成那里的写法。
+
 引用约定：带 `P` 前缀的章节（`P§−1`、`P§0.A.0`、`P§0.B`、`P§1 B1`、`P§3`）指 pipeline.md，不带前缀的指本文件。
 
 > **流水线背景（BMad 6.11+）**：BMad 6.11 把 `bmad-create-story` / `bmad-dev-story` 合并成 `bmad-build` / `bmad-build-auto`，6.12 默认不再安装旧 skill。现在每条 story 的「规划 → 实现 → 多层对抗 review → commit」由**一次** `bmad-build-auto` 跑完（P§1 B1），harness 负责它前后的事：事前清 retro 阻塞、注入 deferred 待办，事后审计 commit 区间、补外部 codex（项目没把 codex 挂进 build 时）、按需追加一轮 follow-up review、同步 sprint-status 与 deferred ledger，然后做 epic retro 和 retro 残余处理。测试由 bmad-build-auto 在实现阶段跑，流水线没有单独的测试阶段（P§1「测试由谁负责」）。旧流水线启动、尚未完成的 story 见 P§1.L。
@@ -49,7 +51,7 @@ allowed-tools: Bash, Read, Edit, Write, Agent, Task, AskUserQuestion
    bash .claude/harness/scripts/check_bmad_runtime.sh
    ```
    `STATUS=fail` → halt，把每行 `REMEDIATION=` 原样给用户（典型：没装 `uv`；BMad 低于 6.11；嵌套子 agent 被关）。`STATUS=ok` → 记下 `CODEX_IN_BUILD=`（非 `none` 表示 codex 已作为 review layer 挂进 bmad-build-auto，B2 外部 codex 不跑）。
-1. `python3 .claude/harness/scripts/sprint-status.py count` — 输出 `<剩余>/<总数>`；文件缺失 → halt，提示先跑 `bmad-sprint-planning`。
+1. `python3 .claude/harness/scripts/sprint-status.py count` — 输出 `<剩余>/<总数>`；文件缺失 → halt，提示先跑 `bmad-sprint-planning`。BMad 7.x 读的是 ticket 树，读不出来时 stderr 有 `REASON=`，halt 并原样转告。
 1.5. **retro_action_items 写法检查**：`python3 .claude/harness/scripts/sprint-status.py migrate-retro-items --check`。退出码 3 = 还有 harness-zh ≤ 0.1.39 的标量写法（`A1: pending` + 过缩进子键，不是合法 YAML；BMad 6.12 的 retro / sprint-planning 脚本整文件按 YAML 解析，会直接失败）→ 工作区干净时跑 `python3 .claude/harness/scripts/sprint-status.py migrate-retro-items`，再 `python3 .claude/harness/scripts/harness-commit.py retro-migrate -` 按 P§−1.d commit（位参 key 用 `-` 占位）。工作区不干净时先按第 2 步处理，迁移留到下次启动。
 1.6. **依赖写法检查**：`python3 .claude/harness/scripts/sprint-status.py flatten-deps --check`。退出码 3 = `development_status` 里还有多行块写法（`key:` 下面嵌套 `status:` / `depends_on:`）。BMad 6.12.4 的 retrospective `detect-epic` 会把这种块里已经 done 的 story 算成未完成，retro 因此判 `rejected`，`sprint_plan.py` 也会直接报错（issue #14）。工作区干净时跑 `python3 .claude/harness/scripts/sprint-status.py flatten-deps`，再 `python3 .claude/harness/scripts/harness-commit.py deps-migrate -` 按 P§−1.d commit，并告诉用户一行：依赖已挪到 sprint-status 顶层的 `story_dependencies`。退出码 4 = 块里有别的字段，脚本没动文件，把 stderr 的 `PROBLEM=` 行转告用户，不 halt。工作区不干净时留到下次启动。
 2. `git status --porcelain` — **必须为空**（bmad-build-auto 在脏工作区上直接 HALT）。不为空时：

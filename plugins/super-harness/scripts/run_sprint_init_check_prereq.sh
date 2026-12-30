@@ -169,6 +169,48 @@ PLANNING_REL="$(_rel "$PLANNING_DIR")"
 IMPL_REL="$(_rel "$IMPL_DIR")"
 
 # ---------------------------------------------------------------------------
+# BMad 7.x（issue #64）：规划文档在 initiative 目录里，排期是 ticket 树。
+# 必需：active initiative 读得出来、里面有 story。prd / architecture 缺了只算可选，
+# prd_path 退回 initiative 文件（它是 PRD 提炼出来的）。JSON 字段和 6.x 相同，多一个 bmad_major。
+# ---------------------------------------------------------------------------
+if [ -f "$ROOT/_bmad/method/scripts/tickets.py" ]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT" "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" "$IMPL_REL" "$IMPL_SOURCE" <<'PYEOF'
+import json, sys
+from pathlib import Path
+root, scripts, impl, source = Path(sys.argv[1]), *sys.argv[2:5]
+sys.path.insert(0, scripts)
+import harness_bmad
+err, c, n = "", None, 0
+try:
+    b = harness_bmad.board(root)
+    c, n = b["container"], len(b["stories"])
+except harness_bmad.BmadError as e:
+    err = str(e)
+
+def doc(*kinds):
+    hits = [d / f"{d.name}.md" for k in kinds for d in (sorted(c.glob(f"{k}-*")) if c else []) if (d / f"{d.name}.md").is_file()]
+    return hits[-1].relative_to(root).as_posix() if hits else ""
+
+prd, arch, brief = doc("prd"), doc("architecture", "arch-spine", "arch"), doc("brief")
+own = (c / f"{c.name}.md").relative_to(root).as_posix() if c and (c / f"{c.name}.md").is_file() else ""
+optional = [t for v, t in ((prd, "prd-*/（用 initiative 文件代替）"), (arch, "arch-* / architecture-*/"), (brief, "brief-*/")) if not v]
+ok = n > 0
+print(json.dumps({"all_present": ok, "missing_planning": [], "missing_sprint_status": not ok, "optional_missing": optional,
+                  "planning_dir": c.relative_to(root).as_posix() if c else "", "implementation_dir": impl,
+                  "planning_source": "bmad-config", "implementation_source": "harness-yaml" if source == "harness-yaml" else "default",
+                  "prd_path": prd or own, "prd_form": "run-folder" if prd else ("initiative" if own else ""),
+                  "architecture_path": arch, "architecture_form": "run-folder" if arch else "",
+                  "product_brief_path": brief, "product_brief_form": "run-folder" if brief else "", "bmad_major": 7}, ensure_ascii=False))
+if not ok:
+    print(f"\n❌ ticket 树里没有可以跑的 story — /super-harness:init halt\n  {err or 'active initiative 下面还没有带编号的 ticket'}\n"
+          "  让 Sofia（/bmad-agent-po）建 initiative、拆 epic 和 story；有几个 initiative 时用 /bmad 设 active initiative。\n"
+          "  从 6.x 升上来、还没迁移规划文档的，先跑 /bmad migrate。", file=sys.stderr)
+sys.exit(0 if ok else 3)
+PYEOF
+    exit $?
+fi
+
+# ---------------------------------------------------------------------------
 # BMad 6.12+ 运行目录布局
 # ---------------------------------------------------------------------------
 # bmad-prd / bmad-architecture / bmad-product-brief 把产物写进
@@ -387,13 +429,8 @@ if [ "${#MISSING_PLANNING[@]}" -gt 0 ]; then
         done
     fi
     echo "" >&2
-    if [ -f "$ROOT/_bmad/method/scripts/tickets.py" ]; then
-        echo "⚠️ 这个项目装的是 BMad 7.x，它的规划文档和排期换了位置和格式，上面的检查只认 6.x。" >&2
-        echo "   跑 bash .claude/harness/scripts/check_bmad_runtime.sh 看处理办法。" >&2
-        echo "" >&2
-    fi
     echo "💡 首次使用 BMad（项目根没 _bmad/ 目录）先装：" >&2
-    echo "    npx bmad-method@6 install                       # 交互式（推荐，全选 5 模块）；不带 @6 会装到 7.x" >&2
+    echo "    npx bmad-method@6 install                       # 交互式（推荐，全选 5 模块）；不带 @6 装的是 7.x，也支持，流程不同（见 README）" >&2
     echo "    或 npx bmad-method@6 install --modules core,bmm,bmb,cis,tea --tools claude-code --yes" >&2
     echo "    （installer 自动建 _bmad/ 配置 + 写 .claude/skills/bmad-*/，无需额外 init）" >&2
     echo "" >&2

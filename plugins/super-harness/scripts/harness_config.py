@@ -378,7 +378,10 @@ def get_artifacts_root() -> Path:
 
 
 def get_sprint_status_path() -> Path:
-    return get_artifacts_root() / "sprint-status.yaml"
+    """The harness's ledger: sprint-status.yaml, or harness-ledger.yaml on a BMad 7.x
+    project, where stories and statuses live in the ticket tree (issue #64)."""
+    v7 = (Path(__file__).resolve().parents[3] / "_bmad/method/scripts/tickets.py").is_file()
+    return get_artifacts_root() / ("harness-ledger.yaml" if v7 else "sprint-status.yaml")
 
 
 def get_deferred_work_path() -> Path:

@@ -4,6 +4,52 @@
 
 ---
 
+## v0.6.0 — 2026-12-29 — 支持 BMad 7.x（#64 第 3 到 12 条）
+
+6.x 和 7.x 都支持，按 `_bmad/method/scripts/tickets.py` 在不在判断，一个项目只走一条路。6.x 的行为不变。
+
+**适配层**
+
+- 新增 `scripts/harness_bmad.py`，两个版本的差异都收在这里。7.x 项目上，它把 `tickets.py status` 的结果写成 `sprint-status.yaml` 同样布局的文本，调度、依赖判断、看板照旧读。`tickets.toml` 的内容不解析，只在合流时逐行比对备注。
+- story key 沿用 `<N>-<M>-<slug>`，N 是 epic 编号，M 是 ticket 编号。slug 优先取 build 产物的文件名，开工之后 ticket 改标题，key 和 git tag 不会对不上。
+
+**排期（第 3 条）**
+
+- 前置 story 要到 `done` 才放行。`tickets.py next` 在前置 `built` 时就放行，那时可能还没合流，所以不用它选 story。
+- 没细化、`hitl`、有 `unknown`、带没满足的 checkpoint、前置被 dropped 的 ticket 不派发，`plan`、看板和 `next` 的 `waiting=` 写明原因。issue 没提到 checkpoint：7.3.0 的契约要求由编排器执行，bmad-build-auto 自己不看。`plan_checkpoint` 在 story 细化并确认之后放行，`done_checkpoint` 还不支持，一律不派。
+- `ext-` 外部条件的写法定了：写在 `harness-ledger.yaml` 的 `story_dependencies` 里，和 ticket 的 `after` 合并。
+- ticket 存在外部 tracker、树在仓库外面、active initiative 指向 program 时停下。
+
+**build（第 4 到 8 条）**
+
+- 产物路径只取 `tickets.py find` 的返回值。issue 和契约文档写的是 `*-plan.md`，7.3.0 的代码对新 ticket 返回的是 `*-result.md`，沿用旧文件时才是 `-plan.md`，两种都认。
+- `built` 能通过 build-verify；空实现的 `built` 仍报 `NO_CODE_CHANGE`。B1、B3 中断后按 `built` 正确切入，不重做。`build-sync` 用 `tickets.py mark` 标 `done`。
+- 只有挂在 `thorough_lenses` 的 codex 算内置。自定义文件里有 7.x 不认识的键（常见的是 `review_layers`）时，启动检查停下。
+- B1、B3 的 intent 写明 `review: thorough`，build-verify 输出 `REVIEW=`，不是 thorough 时给 `WARN=`。
+- `keep-patch` 排除 7.x 的产物。`reopen`、`resume` 通过 `mark` 改状态，`blocked_at`、`blocked_reason` 一起清掉。
+
+**retro 和 init（第 9、10 条）**
+
+- 新增 `prompt-suffixes/bmad-retrospective-v7-suffix.md`，要求在 7.x 的 retro 文档末尾追加 Action items，解析代码沿用。行动项写进 `harness-ledger.yaml`。
+- 有 retrospective 文件就算 retro 做过。epic 由用户让 Sofia 关，harness 不标。
+- pre-commit 的 retro 检查对 ticket 树里新增的 build 产物也触发。
+- init 的必需项改成「active initiative 读得出来，里面有带编号的 story」。
+- `sprint-status.py` 新增 `epic-ref`（retro 的参数和文档路径）和 `import-v6`（迁移后跑一次，接回行动项和丢失的依赖）。
+
+**并行（第 11、12 条）**
+
+- `copy_paths` 默认加 `.agents/skills`。lane 里的 skill 是断链时 `prepare` 停下，`doctor` 会指出缺哪一项。
+- 两路都给同一个 ticket 写了备注时，合流取 sprint 分支的版本，再用 `tickets.py note` 把本路的备注补回去。ticket 文件里还有别的改动的，仍按代码冲突处理。合流后重读一遍 ticket 树，读不出来就挂起。
+
+**升级时注意**
+
+- 跑一次 `/super-harness:update`。已有的 `parallel.yaml` 不会被覆盖：7.x 装给多个 agent 的项目，要自己在 `copy_paths` 里加一行 `.agents/skills`。
+- 从 6.x 迁移的步骤见 README「BMad 7.x」。
+
+测试：新增 `bmad7_test.sh`（45 项），`_bmad/` 由上游 7.3.0 的 `setup.py` 生成，ticket 树由上游的 `tickets.py` 读写，bmad-build-auto 和 retro 的产物按契约仿写。需要 `BMAD7_SRC` 指向 v7.3.0 源码，没给时跳过，CI 里必跑。#64 第 11 条的断链和第 12 条的备注冲突，在真的 7.3.0 上复现过。没有做的：用真的 `bmad-build-auto` 和 `bmad-retrospective` 跑一条 story，以及真的 `/bmad migrate`。
+
+---
+
 ## v0.5.7 — 2026-12-29 — 处理 #48～#63，和 #64 的前两条
 
 **合流和 lane**

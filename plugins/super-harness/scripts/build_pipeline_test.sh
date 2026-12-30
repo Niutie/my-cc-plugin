@@ -64,7 +64,7 @@ seed_repo() {
         git config user.email t@t.t; git config user.name t; git config commit.gpgsign false
         mkdir -p "$ART" _bmad-output/planning-artifacts src .claude/harness/scripts
         cp "$SCRIPT_DIR"/harness-commit.py "$SCRIPT_DIR"/harness-state.py "$SCRIPT_DIR"/sprint-status.py \
-           "$SCRIPT_DIR"/harness_config.py "$SCRIPT_DIR"/harness_spec.py .claude/harness/scripts/
+           "$SCRIPT_DIR"/harness_config.py "$SCRIPT_DIR"/harness_spec.py "$SCRIPT_DIR"/harness_bmad.py .claude/harness/scripts/
         printf 'artifacts_root: "_bmad-output/implementation-artifacts"\n' > .claude/harness/harness-project-config.yaml
         printf '# epics\n' > _bmad-output/planning-artifacts/epics.md
         cat > "$ART/sprint-status.yaml" <<'EOF'
@@ -625,7 +625,7 @@ echo "$ART/spec-124-4b-foo.md" | grep -qE "$TRIG" && pass "N6 gate ① letter su
 #      readers agree on both shapes, chore_spec fill writes after status
 d="$(mktemp -d -t rai.XXXXXX)"
 mkdir -p "$d/.claude/harness/scripts" "$d/$ART"
-for f in sprint-status.py harness_config.py harness_spec.py grep_pending_dev_retro_items.sh \
+for f in sprint-status.py harness_config.py harness_spec.py harness_bmad.py grep_pending_dev_retro_items.sh \
          read_harness_config.sh deferred_work_schema_lib.sh harness-commit.py; do cp "$SCRIPT_DIR/$f" "$d/.claude/harness/scripts/"; done
 printf '%s\n' 'development_status:' '  8-1-a: done' 'retro_action_items:' '  epic-8-retro:' \
     '    H1: pending      # legacy scalar' '      category: dev' \

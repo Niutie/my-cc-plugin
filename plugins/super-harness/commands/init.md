@@ -565,6 +565,8 @@ printf '%s\n' "$HELPER_GUIDANCE"
 | `3` | sprint-status.yaml 缺失 | `BMAD_READY=0` → 走 §A.7 "early-exit" 分支 |
 | 其他 | helper 异常（参数错误 / 内部 bug） | **halt** + 报告 exit code + HELPER_OUT verbatim |
 
+**BMad 7.x**（helper JSON 有 `"bmad_major": 7`）：必需项只有一条，active initiative 读得出来并且里面有带编号的 story，不满足时退出码是 3。规划文档在 initiative 目录里找，`prd_path` 没有 PRD 时退回 initiative 文件（`prd_form` 是 `initiative`，§2 照它提取），architecture 和 brief 缺了进 `optional_missing`，对应字段按「没有来源」处理。下表和「产物目录」一段只讲 6.x。
+
 **3 类必需产物 + 1 类可选产物的接受形式**（与 helper 脚本内逻辑一致；本表仅供 LLM 理解，**不要**用于绕过 helper 自己判断）。每项按表里从左到右的顺序认，先命中的算数：
 
 | # | 概念产物 | 必需性 | single（单文件） | run-folder（BMad 6.12+ 运行目录） | sharded（旧版 `bmad-shard-doc`） |
@@ -628,7 +630,9 @@ helper JSON 的 `prd_path` / `architecture_path` / `product_brief_path` 是实�
     首次使用 BMad（项目根没 _bmad/ 目录）先装：
       npx bmad-method@6 install                                # 交互式：全选 5 模块（core/bmm/bmb/cis/tea）+ 选 Claude Code 集成
       # 或 npx bmad-method@6 install --modules core,bmm,bmb,cis,tea --tools claude-code --yes
-    （要写 @6：npm 上的 latest 已经是 7.x，本 plugin 只支持 6.x。installer 会自动建 _bmad/ 配置 + 写 .claude/skills/bmad-*/，无需额外 init 步骤）
+    （installer 会自动建 _bmad/ 配置 + 写 .claude/skills/bmad-*/，无需额外 init 步骤）
+    想用 BMad 7.x：npx bmad-method install -m method -t claude-code，在会话里跑 /bmad setup，再让 Sofia
+    （/bmad-agent-po）建 initiative、拆 epic 和 story。下面的 planning 顺序只适用于 6.x。
 
     BMad 6.12 的 skill 启动依赖 uv（没有就先装：curl -LsSf https://astral.sh/uv/install.sh | sh）。
 

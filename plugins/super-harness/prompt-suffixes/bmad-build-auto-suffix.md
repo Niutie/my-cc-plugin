@@ -20,6 +20,11 @@
 >   D-decisions extract 退役（bmad-build-auto 自带 900–1600 token 范围标准和
 >   `oversized` warning）。
 
+> **BMad 7.x**：`<KEY>` 的产物叫 plan 或 result，文件名由 `tickets.py find` 定，§1 不适用；
+> 其余各节的「spec」都指这份产物。frontmatter 里项目自己加的字段（`cross_story_artifacts`、
+> `codex_exclude_commits` 等）照样写在它里面。§5 的 `planning_artifacts` 在 7.x 里没有
+> 可以声明的目录：规划文档归 Sofia 改，build 不回写。
+
 ---
 
 ## 1. spec 文件名
