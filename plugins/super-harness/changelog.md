@@ -34,6 +34,8 @@
 - 有 retrospective 文件就算 retro 做过。epic 由用户让 Sofia 关，harness 不标。
 - pre-commit 的 retro 检查对 ticket 树里新增的 build 产物也触发。
 - init 的必需项改成「active initiative 读得出来，里面有带编号的 story」。
+- init 在 7.x 项目上自己建 `artifacts_root` 目录和 `deferred-work.md`。7.x 不建这个目录，缺了账本，每条 story 都停在 B0。
+- 第一次 retro 之前没有 `harness-ledger.yaml`，`grep_pending_dev_retro_items.sh` 按 0 项处理，不再报错。
 - `sprint-status.py` 新增 `epic-ref`（retro 的参数和文档路径）和 `import-v6`（迁移后跑一次，接回行动项和丢失的依赖）。
 
 **并行（第 11、12 条）**
@@ -46,7 +48,7 @@
 - 跑一次 `/super-harness:update`。已有的 `parallel.yaml` 不会被覆盖：7.x 装给多个 agent 的项目，要自己在 `copy_paths` 里加一行 `.agents/skills`。
 - 从 6.x 迁移的步骤见 README「BMad 7.x」。
 
-测试：新增 `bmad7_test.sh`（45 项），`_bmad/` 由上游 7.3.0 的 `setup.py` 生成，ticket 树由上游的 `tickets.py` 读写，bmad-build-auto 和 retro 的产物按契约仿写。需要 `BMAD7_SRC` 指向 v7.3.0 源码，没给时跳过，CI 里必跑。#64 第 11 条的断链和第 12 条的备注冲突，在真的 7.3.0 上复现过。没有做的：用真的 `bmad-build-auto` 和 `bmad-retrospective` 跑一条 story，以及真的 `/bmad migrate`。
+测试：新增 `bmad7_test.sh`（47 项），`_bmad/` 由上游 7.3.0 的 `setup.py` 生成，ticket 树由上游的 `tickets.py` 读写，bmad-build-auto 和 retro 的产物按契约仿写。需要 `BMAD7_SRC` 指向 v7.3.0 源码，没给时跳过，CI 里必跑。#64 第 11 条的断链和第 12 条的备注冲突，在真的 7.3.0 上复现过。另外用官方安装器装的 7.3.0 新项目实跑了一遍 `/super-harness:init` 和 `/super-harness:run`：两路 worker 用真的 `bmad-build-auto` 各做一条 story，都按 `review: thorough` 跑完并合流，再用真的 `bmad-retrospective` 做 epic retro。没有做的：真的 `/bmad migrate`，以及在 6.12.4 项目上重新实跑。
 
 ---
 

@@ -237,6 +237,8 @@ rm $ART/harness-ledger.yaml
 echo "== E: retro"
 SS set 1-2-修复登录 done; SS set 1-3-thin-entry wont-do; SS set 1-4-later-story done; git add -A; git commit -qm "close epic 1"
 SS epic-all-done 1 2>/dev/null && [ "$(SS epic-retro-status 1)" = optional ] && ok "E1 epic 1 is due for its retro" || bad "E1"
+OUT="$(bash $S/grep_pending_dev_retro_items.sh 2>&1)"; RC=$?
+[ $RC = 0 ] && [ ! -e $ART/harness-ledger.yaml ] && has '^_PENDING_DEV_:0$' && ok "E1b no ledger before the first retro: zero items, not an error" || bad "E1b rc=$RC"
 R=$TREE/tickets/epic-cart/epic-cart-retrospective.md
 printf -- '---\nepic: epic-cart\ndate: 2026-12-29\nverdict: accepted\n---\n# Retro\n\n## Environment improvements\n\n- x\n\n## Action items\n\n### A1 — 补超时测试\n\n**Owner**: solo-dev\n**Category**: dev\n' > $R
 OUT="$(HC 6 $K --epic 1)"; RC=$?
@@ -285,6 +287,11 @@ has '^  2-2-refund: \[1-1, 2-1, ext-legal\]$' && has '^retro_action_items:$' && 
 OUT="$(SS epic-ref 1)"; has '^EPIC_REF=epic-cart$' && has "^RETRO_FILE=$R$" && ok "M4 epic-ref" || bad "M4"
 OUT="$(bash $S/run_sprint_init_check_prereq.sh --root "$P" 2>&1)"; RC=$?
 [ $RC = 0 ] && has '"all_present": true' && has '"prd_form": "initiative"' && ok "M5 init accepts an initiative with stories" || bad "M5 rc=$RC"
+mv "$ART" "$ART.keep"      # a project that never had this folder: init has to make it, B0 reads the file
+{ printf 'PLUGIN_ROOT="%s"\n' "$PLUGIN_DIR"; awk '/^### A\.3\.b /{f=1} f&&/^```$/{exit} f&&c{print} f&&/^```bash$/{c=1}' "$PLUGIN_DIR/commands/init.md"; } > "$TMP/$BMAD7_HALF.a3b.sh"
+OUT="$(bash "$TMP/$BMAD7_HALF.a3b.sh" 2>&1 && bash $S/grep_pending_deferred_for_story.sh 1-1-build-a-cart 2>&1)"; RC=$?
+[ $RC = 0 ] && has '^DW_BOOTSTRAPPED=1 ' && [ -f $ART/deferred-work.md ] && ok "M5b init creates the deferred-work ledger, B0 can read it" || bad "M5b rc=$RC"
+rm -rf "$ART"; mv "$ART.keep" "$ART"
 OUT="$(python3 $S/harness-prompt-suffix.py build)"; has 'BMad 7.x' && has 'workflow.review=thorough' && has 'bad_plan' && ok "M6 build suffix speaks 7.x" || bad "M6"
 fi
 

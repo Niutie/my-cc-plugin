@@ -201,7 +201,7 @@ echo "CUR_ARTIFACTS_ROOT=$(python3 .claude/harness/scripts/harness_config.py --g
 - `BMAD_IMPL_DIR` 和 `CUR_ARTIFACTS_ROOT` 都非空且不同 → 不改，§A.6 报告里出一行 WARN，请用户确认哪个才对
 - 其他情况 → 不动
 
-### A.3.b 投放 deferred-work.md 骨架（仅当父目录存在且文件不存在）
+### A.3.b 投放 deferred-work.md 骨架（仅当文件不存在；6.x 还要求父目录存在）
 
 ```bash
 # DW_DST 与运行时工具链（grep_deferred_buckets / lint / 无参 detector）同源：
@@ -212,6 +212,8 @@ source .claude/harness/scripts/read_harness_config.sh
 DW_DST="$HARNESS_DEFERRED_WORK_PATH"
 DW_DIR="$(dirname "$DW_DST")"
 DW_BOOTSTRAPPED=0
+# BMad 7.x 不建这个目录（产物在 ticket 树里），由 init 建；缺了它每条 story 都会停在 B0
+[ -f _bmad/method/scripts/tickets.py ] && mkdir -p "$DW_DIR"
 if [ -d "$DW_DIR" ] && [ ! -f "$DW_DST" ]; then
     cp "$PLUGIN_ROOT/templates/deferred-work.md.template" "$DW_DST"
     DW_BOOTSTRAPPED=1
@@ -224,10 +226,10 @@ echo "DW_BOOTSTRAPPED=$DW_BOOTSTRAPPED DW_DST=$DW_DST"
 它们凭印象造一份违规 placeholder（典型症状：bullet 用 `[severity:medium]`
 这种非 schema v1 tag，被 gate ② 整批拒）。
 
-**前提**：artifacts 目录（即上块的 `$DW_DIR` — yaml `artifacts_root` 派生，
+**前提（6.x）**：artifacts 目录（即上块的 `$DW_DIR` — yaml `artifacts_root` 派生，
 缺省时为 `_bmad-output/implementation-artifacts/`）必须已存在（一般由 BMad
 planning 阶段产 `sprint-status.yaml` 时建出）。父目录缺失时跳过——本 init
-不主动创建 BMad 输出目录。
+不主动创建 BMad 输出目录。7.x 没有这一步产物，目录由上块建。
 
 **绝对不能**覆盖既有 `deferred-work.md`（可能含已写入的 FU）。
 

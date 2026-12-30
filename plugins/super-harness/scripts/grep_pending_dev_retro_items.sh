@@ -30,7 +30,7 @@
 #
 # 退出码：
 #   0   正常输出（含「0 项」边界 + 「块缺失」边界，后者 stderr 提示但不计错）
-#   2   sprint-status.yaml 路径不存在 / 参数非法
+#   2   sprint-status.yaml 路径不存在 / 参数非法（7.x 的 harness-ledger.yaml 不存在算 0 项）
 
 set -euo pipefail
 
@@ -48,6 +48,11 @@ if [ -f "$SCRIPT_DIR/deferred_work_schema_lib.sh" ]; then
 fi
 RAI_CODE_RE="${DWSL_RAI_CODE_RE:-[A-Z][A-Za-z0-9-]*}"
 
+# BMad 7.x：第一次 retro 之前没有账本，是常态，按 0 项处理（和 pre-commit、superh.py 一致）。
+if [ ! -f "$SPRINT_STATUS" ] && [ "${SPRINT_STATUS##*/}" = harness-ledger.yaml ]; then
+    printf '_PENDING_DEV_:0\n_WITH_SPEC_:0\n_NO_SPEC_:0\n'
+    exit 0
+fi
 if [ ! -f "$SPRINT_STATUS" ]; then
     echo "ERROR: sprint-status.yaml not found at $SPRINT_STATUS" >&2
     exit 2
